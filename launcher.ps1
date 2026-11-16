@@ -148,7 +148,7 @@ while ($true) {
     Write-Host "[1] Reactivate THE ONE PC Authorized Windows" -ForegroundColor Green
     Write-Host "[2] Reactivate THE ONE PC Office" -ForegroundColor Green
     Write-Host "[3] THE ONE PC Optimization (Clear Temp & Cache)" -ForegroundColor Green
-    Write-Host "[4] Full THE ONE Activation Suite (Run Local .cmd)" -ForegroundColor Green
+    Write-Host "[4] Full THE ONE Activation Suite (Run Remote Script)" -ForegroundColor Green
     Write-Host "[5] Install Essential Apps (WinGet)" -ForegroundColor Green
     Write-Host "[6] Remove Bloatware, OneDrive & Copilot (Speed Up)" -ForegroundColor Green
     Write-Host "[7] Enable MM Agent & Full Optimization Suite" -ForegroundColor Green
@@ -177,11 +177,8 @@ while ($true) {
             Write-Host "Cleanup Complete." -ForegroundColor Green
         }
         '4' { 
-            Write-Host "Downloading and executing Ohook_Activation_AIO.cmd from GitHub..." -ForegroundColor Yellow
-            $cmdPath = "$env:TEMP\Ohook_Activation_AIO.cmd"
-            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/alvinliew88/km/main/Ohook_Activation_AIO.cmd" -OutFile $cmdPath -UseBasicParsing
-            Start-Process -FilePath $cmdPath -Wait
-            Remove-Item $cmdPath -Force -ErrorAction SilentlyContinue
+            Write-Host "Launching irm.lcm.my in new Admin PowerShell..." -ForegroundColor Yellow
+            Start-Process powershell.exe -ArgumentList "-NoExit -NoProfile -ExecutionPolicy Bypass -Command `"irm https://get.activated.win | iex`"" -Verb RunAs
         }
         '5' { 
             Write-Host "Installing Essential Apps (Google Chrome, 7-Zip, VLC, WhatsApp)..." -ForegroundColor Yellow
