@@ -1,11 +1,11 @@
 # ==============================================================================
-# THE ONE SYSTEMS - Authorized Operations Terminal v2.6 (Monochrome Final ASCII)
-# Updated: 2026-12-29 21:12 +08
+# THE ONE SYSTEMS - Authorized Operations Terminal v2.7 (Monochrome Final ASCII)
+# Updated: 2026-12-29 21:19 +08
 # ==============================================================================
 
 # Global settings and paths (update $BuildUpdatedAt each time you push changes)
-$ScriptVersion     = "v2.6"
-$BuildUpdatedAt    = "2026-12-29 21:12 +08"
+$ScriptVersion     = "v2.7"
+$BuildUpdatedAt    = "2026-12-29 21:19 +08"
 $LauncherUrl       = "https://raw.githubusercontent.com/alvinliew88/km/main/launcher.ps1"
 $StateDir          = Join-Path $env:ProgramData "TheOneSystems"
 $PidFile           = Join-Path $StateDir "updater.pid"
@@ -17,7 +17,7 @@ $script:LogoState  = $null
 try {
     $curProto = [int][Net.ServicePointManager]::SecurityProtocol
     if ($curProto -ne 0 -and ($curProto -band 3072) -eq 0) {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]($curProto -bor 3072)
     }
 } catch {}
 
@@ -43,7 +43,7 @@ if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Adm
             Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" -Verb RunAs -ErrorAction Stop
         } else {
             $cb = [DateTime]::UtcNow.Ticks
-            $remoteCmd = "try { `$c=[int][Net.ServicePointManager]::SecurityProtocol; if (`$c -ne 0 -and (`$c -band 3072) -eq 0) { [Net.ServicePointManager]::SecurityProtocol=`$c -bor 3072 }; irm -Uri '${LauncherUrl}?cb=$cb' -UseBasicParsing -ErrorAction Stop | iex } catch { Write-Host ('Launch failed: ' + `$_.Exception.Message) -ForegroundColor Red; Start-Sleep -Seconds 5 }"
+            $remoteCmd = "try { `$c=[int][Net.ServicePointManager]::SecurityProtocol; if (`$c -ne 0 -and (`$c -band 3072) -eq 0) { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType](`$c -bor 3072) }; irm -Uri '${LauncherUrl}?cb=$cb' -UseBasicParsing -ErrorAction Stop | iex } catch { Write-Host ('Launch failed: ' + `$_.Exception.Message) -ForegroundColor Red; Start-Sleep -Seconds 5 }"
             Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"$remoteCmd`"" -Verb RunAs -ErrorAction Stop
         }
     } catch {
@@ -74,7 +74,7 @@ public class TopWindowAPI {
     }
 } catch {}
 
-# 4. Safe monotonic-timer input listener (filters control keys, password mask)
+# 4. Safe monotonic-timer input listener (fast paste, control key filter, password mask)
 function Read-FallbackInput {
     param (
         [string]$Prompt,
@@ -132,6 +132,7 @@ function Read-ConsoleInput {
                     }
                 }
                 $sw.Restart()
+                continue
             }
         } catch {
             Write-Host ""
@@ -382,7 +383,7 @@ function Clear-TempFilesSafely {
     if ($busy.Count -gt 0) {
         Write-Host "Active update/installer detected ($($busy -join ', '))." -ForegroundColor Yellow
         Write-Host "Skipping Temp cleanup to avoid deleting active installer files." -ForegroundColor Yellow
-        return
+        return $false
     }
 
     Write-Host "Clearing System Temp Files (safe mode)..." -ForegroundColor Gray
@@ -400,6 +401,22 @@ function Clear-TempFilesSafely {
                 $skipped++
                 continue
             }
+            # Guard against PS 5.1 Remove-Item traversing nested junctions/symlinks
+            $hasNestedReparse = $false
+            if ($it.PSIsContainer) {
+                try {
+                    $nested = Get-ChildItem -LiteralPath $it.FullName -Recurse -Force -ErrorAction SilentlyContinue |
+                              Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } |
+                              Select-Object -First 1
+                    if ($null -ne $nested) { $hasNestedReparse = $true }
+                } catch {
+                    $hasNestedReparse = $true
+                }
+            }
+            if ($hasNestedReparse) {
+                $skipped++
+                continue
+            }
             try {
                 Remove-Item -LiteralPath $it.FullName -Recurse -Force -ErrorAction Stop
                 $removed++
@@ -409,6 +426,7 @@ function Clear-TempFilesSafely {
         }
     }
     Write-Host "Temp cleanup complete. (Removed: $removed, Locked/Skipped: $skipped)" -ForegroundColor White
+    return $true
 }
 
 # Adaptive white bottom logo (works in fullscreen, 80x25 CMD, and tiny windows)
@@ -617,19 +635,90 @@ function Run-BloatwareRemoval {
     }
 }
 
+# 8b. Direct native irm bootstrapper (no runner window, default TLS, clean output)
+function Invoke-MasBootstrap {
+    param (
+        [ValidateSet("HWID", "Ohook", "MENU")]
+        [string]$Mode = "MENU",
+        [string]$Url  = "https://get.activated.win"
+    )
+
+    try {
+        $resp = Invoke-RestMethod -Uri $Url -TimeoutSec 20 -ErrorAction Stop
+        if ($resp -is [byte[]]) {
+            $scriptText = [System.Text.Encoding]::UTF8.GetString($resp)
+        } else {
+            $scriptText = [string]$resp
+        }
+        $scriptText = $scriptText.TrimStart([char]0xFEFF)
+        if ([string]::IsNullOrWhiteSpace($scriptText)) {
+            throw "Server returned an empty response."
+        }
+        if ($scriptText -match '(?i)^\s*(<!doctype|<html)') {
+            throw "Firewall/proxy/ISP returned an HTML block page instead of a script."
+        }
+
+        $sb = [ScriptBlock]::Create($scriptText)
+        $passArgs = @()
+        if ($Mode -eq "HWID") {
+            $passArgs = @("/HWID")
+        } elseif ($Mode -eq "Ohook") {
+            $passArgs = @("/Ohook")
+        }
+
+        $suppressPattern = '(?i)(massgrave\.dev|Need help\?\s*Check our homepage)'
+        & $sb @passArgs 6>&1 | ForEach-Object {
+            $item = $_
+            if ($null -eq $item) { return }
+            if ($item -is [System.Management.Automation.InformationRecord]) {
+                $md = $item.MessageData
+                if ($md -is [System.Management.Automation.HostInformationMessage]) {
+                    $txt = [string]$md.Message
+                    if ($txt -notmatch $suppressPattern) {
+                        $wh = @{ Object = $txt; NoNewline = [bool]$md.NoNewLine }
+                        try {
+                            if ($null -ne $md.ForegroundColor -and [Enum]::IsDefined([ConsoleColor], [ConsoleColor]$md.ForegroundColor)) {
+                                $wh['ForegroundColor'] = [ConsoleColor]$md.ForegroundColor
+                            }
+                            if ($null -ne $md.BackgroundColor -and [Enum]::IsDefined([ConsoleColor], [ConsoleColor]$md.BackgroundColor)) {
+                                $wh['BackgroundColor'] = [ConsoleColor]$md.BackgroundColor
+                            }
+                        } catch {}
+                        Write-Host @wh
+                    }
+                } else {
+                    $txt = $item.ToString()
+                    if ($txt -notmatch $suppressPattern) {
+                        Write-Host $txt
+                    }
+                }
+            } else {
+                if ($item.ToString() -notmatch $suppressPattern) {
+                    $item | Out-Host
+                }
+            }
+        }
+        return $true
+    } catch {
+        Write-Host "Mode [$Mode] failed: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "Fallback: iex (curl.exe -s --doh-url https://1.1.1.1/dns-query $Url | Out-String)" -ForegroundColor Yellow
+        return $false
+    }
+}
+
 # 9. Standalone background updater launcher (unique ASCII .ps1, mutex-locked)
 function Start-SafeBackgroundUpdater {
     $busyNow = Test-SystemUpdateBusy
     if (($busyNow -join '|') -match 'Option \[8\]') {
         Write-Host "Option [8] background updater is already running. Check the other PowerShell window." -ForegroundColor Yellow
-        return
+        return $false
     }
 
     try {
         Ensure-SafeStateDir
     } catch {
         Write-Host "Failed to prepare secure updater directory ($StateDir): $($_.Exception.Message)" -ForegroundColor Red
-        return
+        return $false
     }
 
     # Clean up stale temp updater scripts (>24h old) from force-closed runs
@@ -643,9 +732,9 @@ function Start-SafeBackgroundUpdater {
     $bgScript = Join-Path $StateDir ("bg_updater_{0}.ps1" -f $randId)
 
     $updateScript = @'
-# THE ONE SYSTEMS - Safe Background Updater v2.6 (Monochrome ASCII Only)
-$ScriptVersion    = "v2.6"
-$BuildUpdatedAt   = "2026-12-29 21:12 +08"
+# THE ONE SYSTEMS - Safe Background Updater v2.7 (Monochrome ASCII Only)
+$ScriptVersion    = "v2.7"
+$BuildUpdatedAt   = "2026-12-29 21:19 +08"
 $StateDir         = Join-Path $env:ProgramData "TheOneSystems"
 $PidFile          = Join-Path $StateDir "updater.pid"
 $LogPath          = Join-Path $StateDir ("update_log_{0}.txt" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
@@ -655,7 +744,7 @@ $PromptTimeoutSec = 300
 try {
     $curProto = [int][Net.ServicePointManager]::SecurityProtocol
     if ($curProto -ne 0 -and ($curProto -band 3072) -eq 0) {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]($curProto -bor 3072)
     }
 } catch {}
 
@@ -1241,9 +1330,11 @@ while ($closeSw.Elapsed.TotalSeconds -lt $closeWaitSec) {
         }
         Write-Host "Safe background updater launched in a separate window." -ForegroundColor White
         Write-Host "Closing this menu after 5m timeout will NOT interrupt it." -ForegroundColor DarkGray
+        return $true
     } catch {
         Write-Host "Failed to launch background updater: $($_.Exception.Message)" -ForegroundColor Red
         Remove-Item -LiteralPath $bgScript -Force -ErrorAction SilentlyContinue
+        return $false
     }
 }
 
@@ -1277,49 +1368,32 @@ while ($true) {
     $rawChoice = Read-ConsoleInput -Prompt "> Select module: " -Timeout $DefaultTimeoutSec -PromptColor White
     Clear-BottomLogo
     if ($null -eq $rawChoice) { exit }
-    $choice = $rawChoice.Trim()
+    $choice    = $rawChoice.Trim()
     $ranAction = $false
+    $skipPause = $false
 
     switch ($choice) {
         '1' {
-            $ranAction = $true
-            Write-Host "Running MAS HWID (Windows)..." -ForegroundColor Gray
-            try {
-                & ([ScriptBlock]::Create((irm "https://get.activated.win" -ErrorAction Stop))) /HWID
-            } catch {
-                Write-Host "Option [1] failed: $($_.Exception.Message)" -ForegroundColor Red
-                Write-Host "Fallback: iex (curl.exe -s --doh-url https://1.1.1.1/dns-query https://get.activated.win | Out-String)" -ForegroundColor Yellow
-            }
+            $ok = Invoke-MasBootstrap -Mode "HWID"
+            $ranAction = $ok
         }
         '2' {
-            $ranAction = $true
-            Write-Host "Running MAS Ohook (Office)..." -ForegroundColor Gray
-            try {
-                & ([ScriptBlock]::Create((irm "https://get.activated.win" -ErrorAction Stop))) /Ohook
-            } catch {
-                Write-Host "Option [2] failed: $($_.Exception.Message)" -ForegroundColor Red
-                Write-Host "Fallback: iex (curl.exe -s --doh-url https://1.1.1.1/dns-query https://get.activated.win | Out-String)" -ForegroundColor Yellow
-            }
+            $ok = Invoke-MasBootstrap -Mode "Ohook"
+            $ranAction = $ok
         }
         '3' {
-            $ranAction = $true
-            Write-Host "Opening Microsoft Activation Scripts menu (get.activated.win)..." -ForegroundColor Gray
-            try {
-                irm "https://get.activated.win" -ErrorAction Stop | iex
-            } catch {
-                Write-Host "Option [3] failed: $($_.Exception.Message)" -ForegroundColor Red
-                Write-Host "Fallback: iex (curl.exe -s --doh-url https://1.1.1.1/dns-query https://get.activated.win | Out-String)" -ForegroundColor Yellow
-            }
+            $ok = Invoke-MasBootstrap -Mode "MENU"
+            $ranAction = $ok
+            $skipPause = $ok
         }
         '4' {
-            $ranAction = $true
-            Clear-TempFilesSafely
+            $ranAction = Clear-TempFilesSafely
         }
         '5' {
-            $ranAction = $true
             if (-not (Get-Command "winget" -ErrorAction SilentlyContinue)) {
                 Write-Host "WinGet is not available on this PC. Update 'App Installer' from Microsoft Store first." -ForegroundColor Red
             } else {
+                $ranAction = $true
                 $wgHelp = ""
                 try { $wgHelp = (winget install --help 2>$null | Out-String) } catch {}
                 $hasNonInt = ($wgHelp -match "--disable-interactivity")
@@ -1350,15 +1424,16 @@ while ($true) {
             }
         }
         '6' {
-            $ranAction = $true
             Write-Host "Make sure this PC does NOT rely on OneDrive to sync Desktop/Documents/Pictures." -ForegroundColor Yellow
             $odAns = Read-ConsoleInput -Prompt "[Y] Remove Copilot+Social+OneDrive | [S] Skip OneDrive | [N] Cancel: " -Timeout $DefaultTimeoutSec -PromptColor Gray
             if ($null -eq $odAns) { exit }
             $odAns = $odAns.Trim().ToUpper()
             if ($odAns -eq 'Y') {
+                $ranAction = $true
                 Run-BloatwareRemoval -RemoveOneDrive $true
                 Write-Host "Selected bloatware, Copilot, and OneDrive cleanup finished." -ForegroundColor White
             } elseif ($odAns -eq 'S') {
+                $ranAction = $true
                 Run-BloatwareRemoval -RemoveOneDrive $false
                 Write-Host "Selected bloatware and Copilot cleanup finished (OneDrive kept)." -ForegroundColor White
             } else {
@@ -1371,19 +1446,18 @@ while ($true) {
             Run-OptimizationSuite
         }
         '8' {
-            $ranAction = $true
-            Start-SafeBackgroundUpdater
+            $ranAction = Start-SafeBackgroundUpdater
         }
         '9' {
-            $ranAction = $true
             Write-Host "Make sure this PC does NOT rely on OneDrive to sync Desktop/Documents/Pictures." -ForegroundColor Yellow
             $odAns9 = Read-ConsoleInput -Prompt "[Y] Include OneDrive removal | [S] Keep OneDrive | [N] Cancel: " -Timeout $DefaultTimeoutSec -PromptColor Gray
             if ($null -eq $odAns9) { exit }
             $odAns9 = $odAns9.Trim().ToUpper()
             if ($odAns9 -eq 'Y' -or $odAns9 -eq 'S') {
+                $ranAction = $true
                 Clear-Host
                 Write-Host "--- STEP 1: CLEARING SYSTEM TEMP FILES (SAFE) ---" -ForegroundColor White
-                Clear-TempFilesSafely
+                [void](Clear-TempFilesSafely)
                 Write-Host ""
                 Write-Host "--- STEP 2: REMOVING BLOATWARE & COPILOT ---" -ForegroundColor White
                 Run-BloatwareRemoval -RemoveOneDrive ($odAns9 -eq 'Y')
@@ -1395,7 +1469,6 @@ while ($true) {
             }
         }
         '10' {
-            $ranAction = $true
             $buildNum = 0
             try {
                 $buildNum = [int](Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue).CurrentBuildNumber
@@ -1420,6 +1493,7 @@ while ($true) {
                         try {
                             if (-not (Test-Path -Path $ciPath)) { New-Item -Path $ciPath -Force -ErrorAction Stop | Out-Null }
                             Set-ItemProperty -Path $ciPath -Name "VerifiedAndReputablePolicyState" -Value 0 -Type DWord -Force -ErrorAction Stop
+                            $ranAction = $true
                             if (Get-Command "CiTool.exe" -ErrorAction SilentlyContinue) {
                                 $global:LASTEXITCODE = 0
                                 & CiTool.exe -r 2>&1 | Out-Null
@@ -1466,12 +1540,16 @@ while ($true) {
         }
     }
 
-    if ($choice -ne '11' -and $choice -ne '0') {
+    if ($choice -ne '0') {
         if ($ranAction) {
             Ensure-ExplorerRunning
-            Write-Host "`nOperation finished." -ForegroundColor Gray
         }
-        $returnWait = Read-ConsoleInput -Prompt "Press Enter to return to Main Menu... (5m timeout)" -Timeout $DefaultTimeoutSec -PromptColor DarkGray
-        if ($null -eq $returnWait) { exit }
+        if (-not $skipPause) {
+            if ($ranAction) {
+                Write-Host "`nOperation finished." -ForegroundColor Gray
+            }
+            $returnWait = Read-ConsoleInput -Prompt "Press Enter to return to Main Menu... (5m timeout)" -Timeout $DefaultTimeoutSec -PromptColor DarkGray
+            if ($null -eq $returnWait) { exit }
+        }
     }
 }
