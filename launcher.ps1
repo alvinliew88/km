@@ -1,5 +1,5 @@
 # ==============================================================================
-# THE ONE SYSTEMS - Authorized Operations Terminal v2.2 (Final Hardened ASCII)
+# THE ONE SYSTEMS - Authorized Operations Terminal v2.3 (Hardened ASCII Edition)
 # ==============================================================================
 
 # Global settings and paths
@@ -16,13 +16,16 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = $secProto
 } catch {}
 
-# 1. Clear PowerShell command history (Up-arrow history)
+# 1. Clear current session history ONLY (never deletes saved disk history file)
+try {
+    Clear-History -ErrorAction SilentlyContinue
+} catch {}
 try {
     if (Get-Module PSReadLine) {
         [Microsoft.PowerShell.PSConsoleReadLine]::ClearHistory()
-        $HistoryFilePath = (Get-PSReadLineOption).HistorySavePath
-        if ($null -ne $HistoryFilePath -and (Test-Path -LiteralPath $HistoryFilePath)) {
-            Clear-Content -Path $HistoryFilePath -Force -ErrorAction SilentlyContinue
+        $setOptCmd = Get-Command "Set-PSReadLineOption" -ErrorAction SilentlyContinue
+        if ($setOptCmd -and $setOptCmd.Parameters.ContainsKey("HistorySaveStyle")) {
+            Set-PSReadLineOption -HistorySaveStyle SaveNothing -ErrorAction SilentlyContinue
         }
     }
 } catch {}
@@ -78,7 +81,6 @@ function Read-ConsoleInput {
             [void][console]::ReadKey($true)
         }
     } catch {
-        # Fallback for redirected or non-interactive hosts
         if ($IsPassword) {
             try {
                 $sec = Read-Host -Prompt $Prompt -AsSecureString
@@ -229,7 +231,7 @@ function Test-SystemUpdateBusy {
             $msiProcs = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='msiexec.exe'" -ErrorAction SilentlyContinue)
             foreach ($mp in $msiProcs) {
                 $cmd = [string]$mp.CommandLine
-                if ($cmd -and ($cmd -match '(?i)\s(/i|/x|/p|/update|/uninstall|/package|/a|/f[pomesdcvau]*)\b')) {
+                if ($cmd -and ($cmd -match '(?i)(?:^|\s)[/\-](?:i|x|p|update|uninstall|package|a|f[pomesdcvau]*)(?:\s|$|:|")')) {
                     $msiBusy = $true
                     break
                 }
@@ -377,7 +379,7 @@ function Clear-TempFilesSafely {
 # 7. Core Optimization Suite (SysMain and WSearch intentionally preserved)
 function Run-OptimizationSuite {
     Write-Host "=======================================================" -ForegroundColor Cyan
-    Write-Host "   THE ONE SYSTEMS - Safe Optimization Suite v2.2      " -ForegroundColor Cyan
+    Write-Host "   THE ONE SYSTEMS - Safe Optimization Suite v2.3      " -ForegroundColor Cyan
     Write-Host "=======================================================" -ForegroundColor Cyan
 
     Write-Host "[1/4] Enabling MMAgent Memory Compression..." -ForegroundColor Green
@@ -486,15 +488,23 @@ function Start-SafeBackgroundUpdater {
         return
     }
 
+    # Clean up stale temp updater scripts (>24h old) from force-closed runs
+    try {
+        Get-ChildItem -LiteralPath $StateDir -Filter "bg_updater_*.ps1" -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-1) } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    } catch {}
+
     $randId   = [guid]::NewGuid().ToString("N").Substring(0, 8)
     $bgScript = Join-Path $StateDir ("bg_updater_{0}.ps1" -f $randId)
 
     $updateScript = @'
-# THE ONE SYSTEMS - Safe Background Updater v2.2 (Hardened ASCII Only)
-$StateDir  = Join-Path $env:ProgramData "TheOneSystems"
-$PidFile   = Join-Path $StateDir "updater.pid"
-$LogPath   = Join-Path $StateDir ("update_log_{0}.txt" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
-$MutexName = "Global\TheOneSystems_UpdaterLock"
+# THE ONE SYSTEMS - Safe Background Updater v2.3 (Hardened ASCII Only)
+$StateDir         = Join-Path $env:ProgramData "TheOneSystems"
+$PidFile          = Join-Path $StateDir "updater.pid"
+$LogPath          = Join-Path $StateDir ("update_log_{0}.txt" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
+$MutexName        = "Global\TheOneSystems_UpdaterLock"
+$PromptTimeoutSec = 300
 
 try {
     $secProto = [Net.SecurityProtocolType]::Tls12
@@ -502,15 +512,82 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = $secProto
 } catch {}
 
-function Read-SafeYesNo {
-    param([string]$Prompt)
+# 5-minute timed Y/N prompt; returns "__TIMEOUT__" so lock is released if abandoned
+function Read-TimedYesNo {
+    param (
+        [string]$Prompt,
+        [int]$TimeoutSec = 300
+    )
+
     try {
-        $ans = Read-Host -Prompt $Prompt
-        if ($null -eq $ans) { return "" }
-        return $ans.Trim().ToUpper()
+        while ([console]::KeyAvailable) {
+            [void][console]::ReadKey($true)
+        }
     } catch {
-        return ""
+        try {
+            $ans = Read-Host -Prompt $Prompt
+            if ($null -eq $ans) { return "" }
+            return $ans.Trim().ToUpper()
+        } catch {
+            return ""
+        }
     }
+
+    Write-Host ($Prompt + " ") -NoNewline
+    $buf = ""
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
+        try {
+            if ([console]::KeyAvailable) {
+                $key = [console]::ReadKey($true)
+                if ($key.Key -eq 'Enter') {
+                    Write-Host ""
+                    return $buf.Trim().ToUpper()
+                } elseif ($key.Key -eq 'Backspace') {
+                    if ($buf.Length -gt 0) {
+                        $buf = $buf.Substring(0, $buf.Length - 1)
+                        Write-Host "`b `b" -NoNewline
+                    }
+                } elseif ($key.KeyChar -ne [char]0 -and -not [char]::IsControl($key.KeyChar)) {
+                    $buf += $key.KeyChar
+                    Write-Host $key.KeyChar -NoNewline
+                }
+                $sw.Restart()
+            }
+        } catch {
+            Write-Host ""
+            return ""
+        }
+        Start-Sleep -Milliseconds 100
+    }
+
+    Write-Host "`n[TIMEOUT] No input for $TimeoutSec seconds. Auto-exiting to release lock." -ForegroundColor Yellow
+    return "__TIMEOUT__"
+}
+
+function Test-ProtectedWinGetPackage {
+    param (
+        [string]$Id,
+        [string]$Name
+    )
+
+    if ($Id.IndexOf([char]0x2026) -ge 0 -or $Id -match '\.\.\.$') {
+        return "Truncated package ID in terminal width"
+    }
+    if ($Id -notmatch '^[A-Za-z0-9._+\-]+$') {
+        return "Unsupported characters in package ID"
+    }
+
+    $combined = "$Id | $Name"
+    $termPattern   = '(?i)(microsoft\.(windowsterminal|powershell|appinstaller|desktopappinstaller)|wez\.wezterm|alacritty\.alacritty|eugeny\.tabby|maximus5\.conemu|mobatek\.mobaxterm|putty\.putty|\bwindowsterminal\b|\bwindows\s*terminal\b|\bpowershell\b|\bapp\s*installer\b|\bwezterm\b|\balacritty\b|\bconemu\b|\bcmder\b|\bmobaxterm\b|\bputty\b|\bkitty\b|\bterminal\b)'
+    $vpnPattern    = '(?i)(openvpn|wireguard|tailscale|zerotier|cloudflare\.warp|\bcloudflare\s*warp\b|nordvpn|expressvpn|proton\.?vpn|surfshark|mullvad|privateinternetaccess|softether|anyconnect|forticlient|globalprotect|paloalto|hamachi|clash|v2ray|nekoray|sing-?box|tunnelbear|windscribe|cyberghost|ivpn|hotspot\s*shield|\bvpn\b)'
+    $remotePattern = '(?i)(rustdesk|anydesk|teamviewer|parsec|splashtop|ultraviewer|todesk|sunlogin|awesun|oray|nomachine|realvnc|tightvnc|ultravnc|tigervnc|\bvnc\b|remote\.?desktop|supremo|ammyy|aeroadmin|hoptodesk|moonlight|sunshine|logmein|screenconnect|connectwise|ninjarmm|dwservice|meshagent|radmin|openssh|\bmstsc\b|\brdp\b|\bssh\b)'
+
+    if ($combined -match $termPattern)   { return "Terminal / Shell / App Installer (self-close risk)" }
+    if ($combined -match $vpnPattern)    { return "VPN / Mesh Network (disconnect risk)" }
+    if ($combined -match $remotePattern) { return "Remote Desktop / Access Tool (disconnect risk)" }
+    return $null
 }
 
 function Ensure-Explorer {
@@ -549,10 +626,12 @@ function Get-UpdateResultText {
 }
 
 # Acquire single-instance global mutex (handles abandoned lock after hard kill)
-$createdNew = $false
-$mutex      = $null
-$ownsLock   = $false
-$needReboot = $false
+$createdNew       = $false
+$mutex            = $null
+$ownsLock         = $false
+$transcriptActive = $false
+$needReboot       = $false
+$timedOut         = $false
 
 try {
     $mutex = New-Object System.Threading.Mutex($false, $MutexName, [ref]$createdNew)
@@ -572,7 +651,10 @@ try {
         Set-Content -LiteralPath $PidFile -Value "$PID" -Encoding ASCII -Force -ErrorAction SilentlyContinue
     } catch {}
 
-    try { Start-Transcript -Path $LogPath -Force | Out-Null } catch {}
+    try {
+        Start-Transcript -Path $LogPath -Force | Out-Null
+        $transcriptActive = $true
+    } catch {}
 
     # Ensure Windows auto-restarts taskbar shell if Explorer crashes
     $winlogonPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
@@ -581,9 +663,10 @@ try {
     }
 
     Write-Host "=========================================================" -ForegroundColor Cyan
-    Write-Host "   THE ONE SYSTEMS - Safe Updater v2.2 (WU Filtered)     " -ForegroundColor Cyan
+    Write-Host "   THE ONE SYSTEMS - Safe Updater v2.3 (Preview + Guard) " -ForegroundColor Cyan
     Write-Host "=========================================================" -ForegroundColor Cyan
     Write-Host "Closing the main launcher window will NOT stop this updater." -ForegroundColor DarkGray
+    Write-Host "Idle Y/N prompts auto-exit in 5 minutes to release locks." -ForegroundColor DarkGray
 
     # Safety Pre-check: AC power (laptops)
     try {
@@ -616,34 +699,139 @@ try {
     }
     if ($activeRemote.Count -gt 0) {
         Write-Host "WARNING: Active VPN/Remote session detected: $($activeRemote -join ', ')" -ForegroundColor Yellow
-        Write-Host "Upgrading VPN or network software/drivers may disconnect your session." -ForegroundColor Yellow
+        Write-Host "Terminal, VPN, remote tools, and App Installer are excluded by default." -ForegroundColor Yellow
     }
 
-    # --- STEP 1/2: WinGet App Updates ---
-    Write-Host "`n=== [1/2] App Updates via WinGet ===" -ForegroundColor Yellow
+    # --- STEP 1/2: WinGet App Updates (Preview + Default Exclusions) ---
+    Write-Host "`n=== [1/2] App Updates via WinGet (Preview Mode) ===" -ForegroundColor Yellow
     if (-not (Get-Command "winget" -ErrorAction SilentlyContinue)) {
         Write-Host "WinGet is not installed on this PC. Skipping Step 1." -ForegroundColor Yellow
     } else {
-        $runWg = Read-SafeYesNo "Run WinGet upgrade --all now? [Y/N] (N skips to Windows/Driver check)"
-        if ($runWg -eq 'Y') {
-            $wgArgs = @("upgrade", "--all", "--accept-source-agreements", "--accept-package-agreements")
-            $wgHelp = ""
-            try { $wgHelp = (winget upgrade --help 2>$null | Out-String) } catch {}
-            if ($wgHelp -match "--disable-interactivity") {
-                $wgArgs += "--disable-interactivity"
+        $wgHelp = ""
+        try { $wgHelp = (winget upgrade --help 2>$null | Out-String) } catch {}
+        $hasNonInt = ($wgHelp -match "--disable-interactivity")
+
+        $listArgs = @("upgrade", "--accept-source-agreements")
+        if ($hasNonInt) { $listArgs += "--disable-interactivity" }
+
+        Write-Host "Scanning installed apps via WinGet..." -ForegroundColor Cyan
+        $prevOutEnc = [Console]::OutputEncoding
+        $wgLines = @()
+        $wgListExit = 0
+        try {
+            [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+            $global:LASTEXITCODE = 0
+            $wgLines = @(& winget @listArgs 2>&1)
+            $wgListExit = $LASTEXITCODE
+        } catch {
+            Write-Host "WinGet scan error: $($_.Exception.Message)" -ForegroundColor Red
+            $wgListExit = -1
+        } finally {
+            try { [Console]::OutputEncoding = $prevOutEnc } catch {}
+        }
+
+        $safeWg    = New-Object System.Collections.Generic.List[object]
+        $skippedWg = New-Object System.Collections.Generic.List[object]
+        $ellip     = [string][char]0x2026
+        $rowRegex  = '^(?<name>.+?)\s+(?<id>(?:[A-Za-z0-9][A-Za-z0-9._+\-' + $ellip + ']*\.[A-Za-z0-9._+\-' + $ellip + ']+|[A-Za-z0-9]{12,14}))\s+(?<ver>(?:[<>]\s*)?\S+)\s+(?<avail>(?:Unknown|\d\S*|v\d\S*))\s+(?<src>winget|msstore)\s*$'
+
+        $inTable       = $false
+        $unparsedCount = 0
+        foreach ($rawItem in $wgLines) {
+            $rawStr = [string]$rawItem
+            $clean  = [regex]::Replace($rawStr, '\x1B\[[0-9;?]*[ -/]*[@-~]', '')
+            $parts  = $clean -split "`r" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+            if ($parts.Count -eq 0) { continue }
+            $line = ([string]($parts | Select-Object -Last 1)).TrimEnd()
+
+            if (-not $inTable) {
+                if ($line -match '^\s*-{10,}\s*$') { $inTable = $true }
+                continue
             }
-            try {
-                $global:LASTEXITCODE = 0
-                & winget @wgArgs
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Host "WinGet exited with code $LASTEXITCODE (some apps may be up-to-date, in use, or need rerun after App Installer update)." -ForegroundColor Yellow
+
+            if ($line -match '^\s*\d+\s+upgrades?\s+available') { break }
+
+            if ($line -match $rowRegex) {
+                $pkgName  = $Matches['name'].Trim()
+                $pkgId    = $Matches['id'].Trim()
+                $pkgVer   = $Matches['ver'].Trim()
+                $pkgAvail = $Matches['avail'].Trim()
+                $pkgSrc   = $Matches['src'].Trim()
+
+                $skipWhy = Test-ProtectedWinGetPackage -Id $pkgId -Name $pkgName
+                $entry = [PSCustomObject]@{
+                    Name   = $pkgName
+                    Id     = $pkgId
+                    Ver    = $pkgVer
+                    Avail  = $pkgAvail
+                    Source = $pkgSrc
+                    Reason = $skipWhy
                 }
-            } catch {
-                Write-Host "WinGet error: $($_.Exception.Message)" -ForegroundColor Red
+                if ($skipWhy) {
+                    [void]$skippedWg.Add($entry)
+                } else {
+                    [void]$safeWg.Add($entry)
+                }
+            } elseif ($line -match '\s+(?:winget|msstore)\s*$') {
+                $unparsedCount++
             }
-            Ensure-Explorer
+        }
+
+        if ($skippedWg.Count -gt 0) {
+            Write-Host "`n--- WINGET SKIPPED (Protected: $($skippedWg.Count)) ---" -ForegroundColor Yellow
+            foreach ($sk in $skippedWg) {
+                Write-Host ("  [SKIP] {0} [{1}] ({2} -> {3})" -f $sk.Name, $sk.Id, $sk.Ver, $sk.Avail) -ForegroundColor DarkYellow
+                Write-Host ("         Reason: {0}" -f $sk.Reason) -ForegroundColor DarkGray
+            }
+        }
+
+        if ($unparsedCount -gt 0) {
+            Write-Host "Note: $unparsedCount WinGet line(s) could not be parsed safely and were skipped." -ForegroundColor DarkGray
+        }
+
+        if ($safeWg.Count -eq 0) {
+            if ($wgListExit -ne 0 -and $skippedWg.Count -eq 0) {
+                Write-Host "WinGet query returned code $wgListExit with no parseable upgrades. Skipping Step 1." -ForegroundColor Yellow
+            } else {
+                Write-Host "`nNo safe WinGet app upgrades pending." -ForegroundColor Green
+            }
         } else {
-            Write-Host "Skipped WinGet upgrades." -ForegroundColor DarkGray
+            Write-Host "`n--- WINGET SAFE TO UPGRADE ($($safeWg.Count)) ---" -ForegroundColor Green
+            for ($i = 0; $i -lt $safeWg.Count; $i++) {
+                $p = $safeWg[$i]
+                Write-Host ("  [{0}] {1} [{2}] ({3} -> {4})" -f ($i + 1), $p.Name, $p.Id, $p.Ver, $p.Avail) -ForegroundColor White
+            }
+
+            $runWg = Read-TimedYesNo -Prompt "`nUpgrade these $($safeWg.Count) safe WinGet app(s)? [Y/N] (5m timeout)" -TimeoutSec $PromptTimeoutSec
+            if ($runWg -eq '__TIMEOUT__') { throw "USER_TIMEOUT" }
+
+            if ($runWg -eq 'Y') {
+                $wgOk   = 0
+                $wgFail = 0
+                for ($i = 0; $i -lt $safeWg.Count; $i++) {
+                    $p = $safeWg[$i]
+                    Write-Host ("`n({0}/{1}) Upgrading {2} [{3}]..." -f ($i + 1), $safeWg.Count, $p.Name, $p.Id) -ForegroundColor Cyan
+                    $upArgs = @("upgrade", "--id", $p.Id, "-e", "--source", $p.Source, "--accept-source-agreements", "--accept-package-agreements")
+                    if ($hasNonInt) { $upArgs += "--disable-interactivity" }
+                    try {
+                        $global:LASTEXITCODE = 0
+                        & winget @upArgs
+                        if ($LASTEXITCODE -eq 0) {
+                            $wgOk++
+                        } else {
+                            $wgFail++
+                            Write-Host ("  [NOTE] {0} exited with code {1} (app may be in use or unchanged)." -f $p.Id, $LASTEXITCODE) -ForegroundColor Yellow
+                        }
+                    } catch {
+                        $wgFail++
+                        Write-Host ("  [FAIL] {0}: {1}" -f $p.Id, $_.Exception.Message) -ForegroundColor Red
+                    }
+                }
+                Write-Host ("`n--- WINGET SUMMARY --- OK: {0} | Failed/Skipped: {1} | Protected: {2}" -f $wgOk, $wgFail, $skippedWg.Count) -ForegroundColor Cyan
+                Ensure-Explorer
+            } else {
+                Write-Host "Skipped WinGet upgrades." -ForegroundColor DarkGray
+            }
         }
     }
 
@@ -663,7 +851,8 @@ try {
     }
     if ($installerCheck.RebootRequiredBeforeInstallation) {
         Write-Host "WARNING: Windows requires a restart to finish a previous update first." -ForegroundColor Yellow
-        $cont = Read-SafeYesNo "Proceed checking anyway? [Y/N]"
+        $cont = Read-TimedYesNo -Prompt "Proceed checking anyway? [Y/N] (5m timeout)" -TimeoutSec $PromptTimeoutSec
+        if ($cont -eq '__TIMEOUT__') { throw "USER_TIMEOUT" }
         if ($cont -ne 'Y') { throw "WU_REBOOT_FIRST" }
     }
 
@@ -780,7 +969,9 @@ try {
         Write-Host "Note: 'Max est.' is Microsoft's upper bound, not actual download size." -ForegroundColor DarkGray
         Write-Host "Large Windows cumulative updates can take 15-30+ minutes to install." -ForegroundColor DarkGray
 
-        $confirm = Read-SafeYesNo "`nInstall these $($safeList.Count) safe update(s)? [Y/N]"
+        $confirm = Read-TimedYesNo -Prompt "`nInstall these $($safeList.Count) safe update(s)? [Y/N] (5m timeout)" -TimeoutSec $PromptTimeoutSec
+        if ($confirm -eq '__TIMEOUT__') { throw "USER_TIMEOUT" }
+
         if ($confirm -eq 'Y') {
             $dlColl = New-Object -ComObject Microsoft.Update.UpdateColl
             foreach ($item in $safeList) {
@@ -845,14 +1036,19 @@ try {
     }
 } catch {
     $msg = $_.Exception.Message
-    if ($msg -eq "WU_BUSY" -or $msg -eq "WU_REBOOT_FIRST" -or $msg -eq "WU_DISABLED") {
+    if ($msg -eq "USER_TIMEOUT") {
+        $timedOut = $true
+        Write-Host "Updater exited due to 5-minute idle timeout. Releasing lock now." -ForegroundColor Yellow
+    } elseif ($msg -eq "WU_BUSY" -or $msg -eq "WU_REBOOT_FIRST" -or $msg -eq "WU_DISABLED") {
         Write-Host "Update step stopped safely ($msg)." -ForegroundColor Yellow
     } else {
         Write-Host "Updater encountered an error: $msg" -ForegroundColor Red
     }
 } finally {
     if ($ownsLock) {
-        try { Stop-Transcript | Out-Null } catch {}
+        if ($transcriptActive) {
+            try { Stop-Transcript | Out-Null } catch {}
+        }
         if (Test-Path -LiteralPath $PidFile) {
             $storedPid = (Get-Content -LiteralPath $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
             if ($storedPid -and $storedPid.Trim() -eq "$PID") {
@@ -867,10 +1063,11 @@ try {
     }
 }
 
+$closeWaitSec = if ($timedOut) { 15 } else { 60 }
 Write-Host "Log saved to: $LogPath" -ForegroundColor DarkGray
-Write-Host "Window will auto-close in 60 seconds (press any key to close now)..." -ForegroundColor Cyan
+Write-Host "Lock released. Window will auto-close in $closeWaitSec seconds (press any key to close now)..." -ForegroundColor Cyan
 $closeSw = [System.Diagnostics.Stopwatch]::StartNew()
-while ($closeSw.Elapsed.TotalSeconds -lt 60) {
+while ($closeSw.Elapsed.TotalSeconds -lt $closeWaitSec) {
     try {
         if ([console]::KeyAvailable) {
             [void][console]::ReadKey($true)
@@ -902,8 +1099,8 @@ while ($closeSw.Elapsed.TotalSeconds -lt 60) {
 while ($true) {
     Clear-Host
     Write-Host "-------------------------------------------------------" -ForegroundColor Cyan
-    Write-Host " T H E   O N E   S Y S T E M S   v2.2" -ForegroundColor Cyan
-    Write-Host " Authorized Operations Terminal (Final Safe Edition)" -ForegroundColor DarkGray
+    Write-Host " T H E   O N E   S Y S T E M S   v2.3" -ForegroundColor Cyan
+    Write-Host " Authorized Operations Terminal (Hardened Edition)" -ForegroundColor DarkGray
     Write-Host "-------------------------------------------------------" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "[1]  Reactivate THE ONE PC Authorized Windows" -ForegroundColor Green
@@ -913,7 +1110,7 @@ while ($true) {
     Write-Host "[5]  Install Essential Apps (WinGet)" -ForegroundColor Green
     Write-Host "[6]  Remove Bloatware, Copilot & Optional OneDrive" -ForegroundColor Green
     Write-Host "[7]  Enable MM Agent & Safe Optimization Suite" -ForegroundColor Green
-    Write-Host "[8]  Safe Driver, WU & App Updater (Filtered, BG)" -ForegroundColor Cyan
+    Write-Host "[8]  Safe Driver, WU & App Updater (Preview, BG)" -ForegroundColor Cyan
     Write-Host "[9]  One-Click ALL Optimizations (Modules 4 + 6 + 7)" -ForegroundColor Magenta
     Write-Host "[10] Disable Smart App Control (Win11 22H2+, Irreversible!)" -ForegroundColor Yellow
     Write-Host "[11] Restart PC Safely (Update Guard + Confirm)" -ForegroundColor Red
