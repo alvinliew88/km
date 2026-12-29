@@ -1,8 +1,11 @@
 # ==============================================================================
-# THE ONE SYSTEMS - Authorized Operations Terminal v2.4 (Final Hardened ASCII)
+# THE ONE SYSTEMS - Authorized Operations Terminal v2.4 (Monochrome Final ASCII)
+# Updated: 2026-12-29 20:13 +08
 # ==============================================================================
 
-# Global settings and paths
+# Global settings and paths (update $BuildUpdatedAt each time you push changes)
+$ScriptVersion     = "v2.4"
+$BuildUpdatedAt    = "2026-12-29 20:13 +08"
 $LauncherUrl       = "https://raw.githubusercontent.com/alvinliew88/km/main/launcher.ps1"
 $StateDir          = Join-Path $env:ProgramData "TheOneSystems"
 $PidFile           = Join-Path $StateDir "updater.pid"
@@ -31,14 +34,15 @@ try {
     }
 } catch {}
 
-# 2. Enforce Administrator elevation (preserves TLS 1.2 for remote launcher)
+# 2. Enforce Administrator elevation (cache-busted remote launch + error guard)
 $currentPrincipal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     try {
         if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
             Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" -Verb RunAs -ErrorAction Stop
         } else {
-            $remoteCmd = "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; irm -Uri '$LauncherUrl' -UseBasicParsing | iex"
+            $cb = [DateTime]::UtcNow.Ticks
+            $remoteCmd = "try { `$p=[Net.SecurityProtocolType]::Tls12; try { `$p=`$p -bor [Net.SecurityProtocolType]::Tls13 } catch {}; [Net.ServicePointManager]::SecurityProtocol=`$p; irm -Uri '${LauncherUrl}?cb=$cb' -UseBasicParsing -ErrorAction Stop | iex } catch { Write-Host ('Launch failed: ' + `$_.Exception.Message) -ForegroundColor Red; Start-Sleep -Seconds 5 }"
             Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"$remoteCmd`"" -Verb RunAs -ErrorAction Stop
         }
     } catch {
@@ -70,11 +74,29 @@ public class TopWindowAPI {
 } catch {}
 
 # 4. Safe monotonic-timer input listener (filters control keys, password mask)
+function Read-FallbackInput {
+    param (
+        [string]$Prompt,
+        [switch]$IsPassword
+    )
+    if ($IsPassword) {
+        try {
+            $sec = Read-Host -Prompt $Prompt -AsSecureString
+            if ($null -eq $sec) { return $null }
+            $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+            try { return [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
+            finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+        } catch { return $null }
+    }
+    try { return (Read-Host -Prompt $Prompt) } catch { return $null }
+}
+
 function Read-ConsoleInput {
     param (
         [string]$Prompt,
         [int]$Timeout = 300,
-        [switch]$IsPassword
+        [switch]$IsPassword,
+        [ConsoleColor]$PromptColor = [ConsoleColor]::White
     )
 
     try {
@@ -82,19 +104,10 @@ function Read-ConsoleInput {
             [void][console]::ReadKey($true)
         }
     } catch {
-        if ($IsPassword) {
-            try {
-                $sec = Read-Host -Prompt $Prompt -AsSecureString
-                if ($null -eq $sec) { return $null }
-                $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-                try { return [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
-                finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-            } catch { return $null }
-        }
-        try { return (Read-Host -Prompt $Prompt) } catch { return $null }
+        return (Read-FallbackInput -Prompt $Prompt -IsPassword:$IsPassword)
     }
 
-    Write-Host $Prompt -NoNewline
+    Write-Host $Prompt -ForegroundColor $PromptColor -NoNewline
     $inputStr = ""
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
@@ -111,15 +124,17 @@ function Read-ConsoleInput {
                         Write-Host "`b `b" -NoNewline
                     }
                 } elseif ($key.KeyChar -ne [char]0 -and -not [char]::IsControl($key.KeyChar)) {
-                    $inputStr += $key.KeyChar
-                    if ($IsPassword) { Write-Host "*" -NoNewline }
-                    else { Write-Host $key.KeyChar -NoNewline }
+                    if ($inputStr.Length -lt 64) {
+                        $inputStr += $key.KeyChar
+                        if ($IsPassword) { Write-Host "*" -NoNewline }
+                        else { Write-Host $key.KeyChar -NoNewline }
+                    }
                 }
                 $sw.Restart()
             }
         } catch {
             Write-Host ""
-            try { return (Read-Host -Prompt $Prompt) } catch { return $null }
+            return (Read-FallbackInput -Prompt $Prompt -IsPassword:$IsPassword)
         }
 
         if ($sw.Elapsed.TotalSeconds -ge $Timeout) {
@@ -130,9 +145,20 @@ function Read-ConsoleInput {
     }
 }
 
+function Write-MenuItem {
+    param (
+        [string]$Key,
+        [string]$Label,
+        [ConsoleColor]$KeyColor   = [ConsoleColor]::Gray,
+        [ConsoleColor]$LabelColor = [ConsoleColor]::White
+    )
+    Write-Host ("{0,-5}" -f "[$Key]") -ForegroundColor $KeyColor -NoNewline
+    Write-Host $Label -ForegroundColor $LabelColor
+}
+
 # 5. Minimal PIN / Password gate (change $ExpectedAuthCode above if desired)
 Clear-Host
-$authCode = Read-ConsoleInput -Prompt "$ " -Timeout $DefaultTimeoutSec -IsPassword
+$authCode = Read-ConsoleInput -Prompt "$ " -Timeout $DefaultTimeoutSec -IsPassword -PromptColor Gray
 if ($null -eq $authCode -or $authCode -ne $ExpectedAuthCode) {
     exit
 }
@@ -164,7 +190,7 @@ function Ensure-SafeStateDir {
         $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidSys, "FullControl", $inh, $prop, "Allow")))
         $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidAdmin, "FullControl", $inh, $prop, "Allow")))
         $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidUsers, "ReadAndExecute", $inh, $prop, "Allow")))
-        Set-Acl -LiteralPath $StateDir -AclObject $acl -ErrorAction Stop
+        [System.IO.Directory]::SetAccessControl($StateDir, $acl)
     } catch {}
 }
 
@@ -297,7 +323,7 @@ function Ensure-ExplorerRunning {
     }
     Write-Host "Explorer not detected. Attempting safe non-elevated restore..." -ForegroundColor Yellow
     if (Start-ExplorerUnelevatedFallback) {
-        Write-Host "Explorer & Taskbar restored." -ForegroundColor Green
+        Write-Host "Explorer & Taskbar restored." -ForegroundColor White
     }
 }
 
@@ -333,7 +359,7 @@ function Restart-ExplorerSafely {
     }
 
     if ($restored) {
-        Write-Host "Explorer & Taskbar verified running." -ForegroundColor Green
+        Write-Host "Explorer & Taskbar verified running." -ForegroundColor White
     }
 }
 
@@ -345,6 +371,8 @@ function Test-SafeTempDir {
     if ($full -match '^[A-Za-z]:$') { return $false }
     if ($full -notmatch '(?i)\\temp($|\\)') { return $false }
     if (-not (Test-Path -LiteralPath $full -PathType Container)) { return $false }
+    $dirItem = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+    if (-not $dirItem -or ($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
     return $true
 }
 
@@ -356,8 +384,10 @@ function Clear-TempFilesSafely {
         return
     }
 
-    Write-Host "Clearing System Temp Files (safe mode)..." -ForegroundColor Yellow
+    Write-Host "Clearing System Temp Files (safe mode)..." -ForegroundColor Gray
     $targets = @($env:TEMP, (Join-Path $env:windir "Temp"))
+    $removed = 0
+    $skipped = 0
     foreach ($dir in $targets) {
         if (-not (Test-SafeTempDir -Path $dir)) {
             Write-Host "Skipped invalid or unsafe temp path: $dir" -ForegroundColor DarkGray
@@ -366,12 +396,18 @@ function Clear-TempFilesSafely {
         $items = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)
         foreach ($it in $items) {
             if ($it.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                $skipped++
                 continue
             }
-            Remove-Item -LiteralPath $it.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            try {
+                Remove-Item -LiteralPath $it.FullName -Recurse -Force -ErrorAction Stop
+                $removed++
+            } catch {
+                $skipped++
+            }
         }
     }
-    Write-Host "Temp Cleanup Complete." -ForegroundColor Green
+    Write-Host "Temp cleanup complete. (Removed: $removed, Locked/Skipped: $skipped)" -ForegroundColor White
 }
 
 # Adaptive white bottom logo (works in fullscreen, 80x25 CMD, and tiny windows)
@@ -386,9 +422,9 @@ function Show-BottomLogo {
         '  #    #   #  #####      ###   #   #  #####'
     )
     $tier2 = @(
-        '_____  |   |  _____     ___   |\  |  _____',
-        '  |    |---|  |__      |   |  | \ |  |__  ',
-        '  |    |   |  |____    |___|  |  \|  |____'
+        '_____  |   |  _____      ___   |\  |  _____',
+        '  |    |---|  |__       |   |  | \ |  |__  ',
+        '  |    |   |  |____     |___|  |  \|  |____'
     )
     $tier3 = @(
         'T  H  E   O  N  E'
@@ -475,16 +511,26 @@ function Clear-BottomLogo {
 
 # 7. Core Optimization Suite (SysMain and WSearch intentionally preserved)
 function Run-OptimizationSuite {
-    Write-Host "=======================================================" -ForegroundColor Cyan
-    Write-Host "   THE ONE SYSTEMS - Safe Optimization Suite v2.4      " -ForegroundColor Cyan
-    Write-Host "=======================================================" -ForegroundColor Cyan
+    Write-Host "-------------------------------------------------------" -ForegroundColor DarkGray
+    Write-Host " THE ONE SYSTEMS - Safe Optimization Suite $ScriptVersion" -ForegroundColor White
+    Write-Host "-------------------------------------------------------" -ForegroundColor DarkGray
 
-    Write-Host "[1/4] Enabling MMAgent Memory Compression..." -ForegroundColor Green
+    Write-Host "[1/4] Enabling MMAgent Memory Compression..." -ForegroundColor White
     if (Get-Command "Enable-MMAgent" -ErrorAction SilentlyContinue) {
-        Enable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue
+        try {
+            Enable-MMAgent -MemoryCompression -ErrorAction Stop
+        } catch {
+            Write-Host "MMAgent note: $($_.Exception.Message)" -ForegroundColor DarkGray
+        }
+        try {
+            $mmState = Get-MMAgent -ErrorAction SilentlyContinue
+            if ($null -ne $mmState) {
+                Write-Host "MemoryCompression status: $($mmState.MemoryCompression)" -ForegroundColor Gray
+            }
+        } catch {}
         $sysMain = Get-Service -Name "SysMain" -ErrorAction SilentlyContinue
         if ($sysMain -and $sysMain.StartType -eq 'Disabled') {
-            Write-Host "Note: SysMain is currently Disabled; Memory Compression works best with SysMain enabled." -ForegroundColor DarkGray
+            Write-Host "Note: SysMain is Disabled; Memory Compression works best with SysMain enabled." -ForegroundColor DarkGray
         } else {
             Write-Host "SysMain & Windows Search (WSearch) preserved for stability." -ForegroundColor DarkGray
         }
@@ -492,7 +538,7 @@ function Run-OptimizationSuite {
         Write-Host "MMAgent cmdlet not available on this OS edition; skipping." -ForegroundColor DarkGray
     }
 
-    Write-Host "[2/4] Disabling DiagTrack & Reducing Telemetry..." -ForegroundColor Green
+    Write-Host "[2/4] Disabling DiagTrack & Reducing Telemetry..." -ForegroundColor White
     $diagSvc = Get-Service -Name "DiagTrack" -ErrorAction SilentlyContinue
     if ($diagSvc) {
         Stop-Service -Name "DiagTrack" -Force -ErrorAction SilentlyContinue
@@ -504,7 +550,7 @@ function Run-OptimizationSuite {
     }
     Set-ItemProperty -Path $diagPath -Name "AllowTelemetry" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
 
-    Write-Host "[3/4] Applying Performance Visual Effects..." -ForegroundColor Green
+    Write-Host "[3/4] Applying Performance Visual Effects..." -ForegroundColor White
     $vfxPath  = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects"
     $deskPath = "HKCU:\Control Panel\Desktop"
     $advPath  = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
@@ -514,14 +560,14 @@ function Run-OptimizationSuite {
     Set-ItemProperty -Path $vfxPath -Name "VisualFXSetting" -Value 3 -Type DWord -Force -ErrorAction SilentlyContinue
     Set-ItemProperty -Path $deskPath -Name "FontSmoothing" -Value "2" -Type String -Force -ErrorAction SilentlyContinue
     Set-ItemProperty -Path $advPath -Name "IconsOnly" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
-    Set-ItemProperty -Path $advPath -Name "DropShadow" -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
+    Set-ItemProperty -Path $advPath -Name "ListviewShadow" -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
 
-    Write-Host "[4/4] Safely Restarting Explorer..." -ForegroundColor Green
+    Write-Host "[4/4] Safely Restarting Explorer..." -ForegroundColor White
     Restart-ExplorerSafely
 
-    Write-Host "=======================================================" -ForegroundColor Cyan
-    Write-Host "   Optimization Complete!                              " -ForegroundColor Cyan
-    Write-Host "=======================================================" -ForegroundColor Cyan
+    Write-Host "-------------------------------------------------------" -ForegroundColor DarkGray
+    Write-Host " Optimization Complete." -ForegroundColor White
+    Write-Host "-------------------------------------------------------" -ForegroundColor DarkGray
 }
 
 # 8. Bloatware / Copilot / Optional OneDrive removal
@@ -530,7 +576,7 @@ function Run-BloatwareRemoval {
         [bool]$RemoveOneDrive = $false
     )
 
-    Write-Host "Disabling Copilot Button & Policy..." -ForegroundColor Yellow
+    Write-Host "Disabling Copilot Button & Policy..." -ForegroundColor Gray
     $copilotPath = "HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot"
     $advPath     = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
     if (-not (Test-Path -Path $copilotPath)) { New-Item -Path $copilotPath -Force -ErrorAction SilentlyContinue | Out-Null }
@@ -539,7 +585,7 @@ function Run-BloatwareRemoval {
     Set-ItemProperty -Path $advPath -Name "ShowCopilotButton" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
 
     if ($RemoveOneDrive) {
-        Write-Host "Terminating and Uninstalling OneDrive..." -ForegroundColor Yellow
+        Write-Host "Terminating and Uninstalling OneDrive..." -ForegroundColor Gray
         Stop-Process -Name "OneDrive" -Force -ErrorAction SilentlyContinue
         Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "OneDrive" -ErrorAction SilentlyContinue
 
@@ -562,7 +608,7 @@ function Run-BloatwareRemoval {
         Write-Host "Keeping OneDrive untouched (safer if user syncs Desktop/Documents)." -ForegroundColor DarkGray
     }
 
-    Write-Host "Removing Social Media Bloatware (TikTok, Instagram, Facebook)..." -ForegroundColor Yellow
+    Write-Host "Removing Social Media Bloatware (TikTok, Instagram, Facebook)..." -ForegroundColor Gray
     foreach ($pattern in @("*TikTok*", "*Instagram*", "*Facebook*")) {
         try {
             Get-AppxPackage $pattern -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
@@ -596,7 +642,9 @@ function Start-SafeBackgroundUpdater {
     $bgScript = Join-Path $StateDir ("bg_updater_{0}.ps1" -f $randId)
 
     $updateScript = @'
-# THE ONE SYSTEMS - Safe Background Updater v2.4 (Hardened ASCII Only)
+# THE ONE SYSTEMS - Safe Background Updater v2.4 (Monochrome ASCII Only)
+$ScriptVersion    = "v2.4"
+$BuildUpdatedAt   = "2026-12-29 20:13 +08"
 $StateDir         = Join-Path $env:ProgramData "TheOneSystems"
 $PidFile          = Join-Path $StateDir "updater.pid"
 $LogPath          = Join-Path $StateDir ("update_log_{0}.txt" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
@@ -630,7 +678,7 @@ function Read-TimedYesNo {
         }
     }
 
-    Write-Host ($Prompt + " ") -NoNewline
+    Write-Host ($Prompt + " ") -ForegroundColor White -NoNewline
     $buf = ""
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
@@ -647,8 +695,10 @@ function Read-TimedYesNo {
                         Write-Host "`b `b" -NoNewline
                     }
                 } elseif ($key.KeyChar -ne [char]0 -and -not [char]::IsControl($key.KeyChar)) {
-                    $buf += $key.KeyChar
-                    Write-Host $key.KeyChar -NoNewline
+                    if ($buf.Length -lt 16) {
+                        $buf += $key.KeyChar
+                        Write-Host $key.KeyChar -NoNewline
+                    }
                 }
                 $sw.Restart()
             }
@@ -759,9 +809,10 @@ try {
         Set-ItemProperty -Path $winlogonPath -Name "AutoRestartShell" -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
     }
 
-    Write-Host "=========================================================" -ForegroundColor Cyan
-    Write-Host "   THE ONE SYSTEMS - Safe Updater v2.4 (Preview + Guard) " -ForegroundColor Cyan
-    Write-Host "=========================================================" -ForegroundColor Cyan
+    Write-Host "---------------------------------------------------------" -ForegroundColor DarkGray
+    Write-Host " THE ONE SYSTEMS - Safe Updater $ScriptVersion" -ForegroundColor White
+    Write-Host " Updated: $BuildUpdatedAt" -ForegroundColor Gray
+    Write-Host "---------------------------------------------------------" -ForegroundColor DarkGray
     Write-Host "Closing the main launcher window will NOT stop this updater." -ForegroundColor DarkGray
     Write-Host "Idle Y/N prompts auto-exit in 5 minutes to release locks." -ForegroundColor DarkGray
 
@@ -800,7 +851,7 @@ try {
     }
 
     # --- STEP 1/2: WinGet App Updates (Preview + Default Exclusions) ---
-    Write-Host "`n=== [1/2] App Updates via WinGet (Preview Mode) ===" -ForegroundColor Yellow
+    Write-Host "`n=== [1/2] App Updates via WinGet (Preview Mode) ===" -ForegroundColor White
     if (-not (Get-Command "winget" -ErrorAction SilentlyContinue)) {
         Write-Host "WinGet is not installed on this PC. Skipping Step 1." -ForegroundColor Yellow
     } else {
@@ -811,7 +862,7 @@ try {
         $listArgs = @("upgrade", "--accept-source-agreements")
         if ($hasNonInt) { $listArgs += "--disable-interactivity" }
 
-        Write-Host "Scanning installed apps via WinGet..." -ForegroundColor Cyan
+        Write-Host "Scanning installed apps via WinGet..." -ForegroundColor Gray
         $prevOutEnc = [Console]::OutputEncoding
         $wgLines = @()
         $wgListExit = 0
@@ -877,7 +928,7 @@ try {
         if ($skippedWg.Count -gt 0) {
             Write-Host "`n--- WINGET SKIPPED (Protected: $($skippedWg.Count)) ---" -ForegroundColor Yellow
             foreach ($sk in $skippedWg) {
-                Write-Host ("  [SKIP] {0} [{1}] ({2} -> {3})" -f $sk.Name, $sk.Id, $sk.Ver, $sk.Avail) -ForegroundColor DarkYellow
+                Write-Host ("  [SKIP] {0} [{1}] ({2} -> {3})" -f $sk.Name, $sk.Id, $sk.Ver, $sk.Avail) -ForegroundColor Gray
                 Write-Host ("         Reason: {0}" -f $sk.Reason) -ForegroundColor DarkGray
             }
         }
@@ -888,15 +939,16 @@ try {
 
         if ($safeWg.Count -eq 0) {
             if ($wgListExit -ne 0 -and $skippedWg.Count -eq 0) {
-                Write-Host "WinGet query returned code $wgListExit with no parseable upgrades. Skipping Step 1." -ForegroundColor Yellow
+                $hexExit = ("0x{0:X8}" -f ($wgListExit -band 0xFFFFFFFFL))
+                Write-Host "WinGet query returned code $wgListExit ($hexExit) with no parseable upgrades. Skipping Step 1." -ForegroundColor Yellow
             } else {
-                Write-Host "`nNo safe WinGet app upgrades pending." -ForegroundColor Green
+                Write-Host "`nNo safe WinGet app upgrades pending." -ForegroundColor Gray
             }
         } else {
-            Write-Host "`n--- WINGET SAFE TO UPGRADE ($($safeWg.Count)) ---" -ForegroundColor Green
+            Write-Host "`n--- WINGET SAFE TO UPGRADE ($($safeWg.Count)) ---" -ForegroundColor White
             for ($i = 0; $i -lt $safeWg.Count; $i++) {
                 $p = $safeWg[$i]
-                Write-Host ("  [{0}] {1} [{2}] ({3} -> {4})" -f ($i + 1), $p.Name, $p.Id, $p.Ver, $p.Avail) -ForegroundColor White
+                Write-Host ("  [{0}] {1} [{2}] ({3} -> {4})" -f ($i + 1), $p.Name, $p.Id, $p.Ver, $p.Avail) -ForegroundColor Gray
             }
 
             $runWg = Read-TimedYesNo -Prompt "`nUpgrade these $($safeWg.Count) safe WinGet app(s)? [Y/N] (5m timeout)" -TimeoutSec $PromptTimeoutSec
@@ -907,7 +959,7 @@ try {
                 $wgFail = 0
                 for ($i = 0; $i -lt $safeWg.Count; $i++) {
                     $p = $safeWg[$i]
-                    Write-Host ("`n({0}/{1}) Upgrading {2} [{3}]..." -f ($i + 1), $safeWg.Count, $p.Name, $p.Id) -ForegroundColor Cyan
+                    Write-Host ("`n({0}/{1}) Upgrading {2} [{3}]..." -f ($i + 1), $safeWg.Count, $p.Name, $p.Id) -ForegroundColor White
                     $upArgs = @("upgrade", "--id", $p.Id, "-e", "--source", $p.Source, "--accept-source-agreements", "--accept-package-agreements")
                     if ($hasNonInt) { $upArgs += "--disable-interactivity" }
                     try {
@@ -917,14 +969,15 @@ try {
                             $wgOk++
                         } else {
                             $wgFail++
-                            Write-Host ("  [NOTE] {0} exited with code {1} (app may be in use or unchanged)." -f $p.Id, $LASTEXITCODE) -ForegroundColor Yellow
+                            $hexCode = ("0x{0:X8}" -f ($LASTEXITCODE -band 0xFFFFFFFFL))
+                            Write-Host ("  [NOTE] {0} exited with code {1} ({2}; app may be in use or unchanged)." -f $p.Id, $LASTEXITCODE, $hexCode) -ForegroundColor Yellow
                         }
                     } catch {
                         $wgFail++
                         Write-Host ("  [FAIL] {0}: {1}" -f $p.Id, $_.Exception.Message) -ForegroundColor Red
                     }
                 }
-                Write-Host ("`n--- WINGET SUMMARY --- OK: {0} | Failed/Skipped: {1} | Protected: {2}" -f $wgOk, $wgFail, $skippedWg.Count) -ForegroundColor Cyan
+                Write-Host ("`n--- WINGET SUMMARY --- OK: {0} | Failed/Skipped: {1} | Protected: {2}" -f $wgOk, $wgFail, $skippedWg.Count) -ForegroundColor White
                 Ensure-Explorer
             } else {
                 Write-Host "Skipped WinGet upgrades." -ForegroundColor DarkGray
@@ -933,7 +986,7 @@ try {
     }
 
     # --- STEP 2/2: Filtered Windows & Safe Driver Updates (Native COM API) ---
-    Write-Host "`n=== [2/2] Safe Windows & Driver Check (Native Microsoft Update) ===" -ForegroundColor Yellow
+    Write-Host "`n=== [2/2] Safe Windows & Driver Check (Native Microsoft Update) ===" -ForegroundColor White
     $wuSvc = Get-Service -Name "wuauserv" -ErrorAction SilentlyContinue
     if ($wuSvc -and $wuSvc.StartType -eq 'Disabled') {
         Write-Host "Windows Update service (wuauserv) is Disabled on this PC. Skipping Step 2." -ForegroundColor Red
@@ -977,7 +1030,7 @@ try {
         $searcher.ServerSelection = 0
     }
 
-    Write-Host "Scanning for pending updates and drivers (this may take 1-3 minutes)..." -ForegroundColor Cyan
+    Write-Host "Scanning for pending updates and drivers (this may take 1-3 minutes)..." -ForegroundColor Gray
     $searchResult = $searcher.Search("IsInstalled=0 and IsHidden=0")
     if ($searchResult.ResultCode -ne 2) {
         Write-Host "Warning: Update search result code = $($searchResult.ResultCode)" -ForegroundColor Yellow
@@ -1046,19 +1099,19 @@ try {
     if ($skippedList.Count -gt 0) {
         Write-Host "`n--- SKIPPED (High-Risk / Excluded: $($skippedList.Count)) ---" -ForegroundColor Yellow
         foreach ($sk in $skippedList) {
-            Write-Host "  [SKIP] $($sk.Title)" -ForegroundColor DarkYellow
+            Write-Host "  [SKIP] $($sk.Title)" -ForegroundColor Gray
             Write-Host "         Reason: $($sk.Reason)" -ForegroundColor DarkGray
         }
     }
 
     if ($safeList.Count -eq 0) {
-        Write-Host "`nNo safe pending updates or drivers found." -ForegroundColor Green
+        Write-Host "`nNo safe pending updates or drivers found." -ForegroundColor Gray
     } else {
-        Write-Host "`n--- SAFE UPDATES TO INSTALL ($($safeList.Count)) ---" -ForegroundColor Green
+        Write-Host "`n--- SAFE UPDATES TO INSTALL ($($safeList.Count)) ---" -ForegroundColor White
         for ($i = 0; $i -lt $safeList.Count; $i++) {
             $item = $safeList[$i]
             $rbTag = if ($item.MayReboot) { " [May need reboot]" } else { "" }
-            Write-Host ("  [{0}] [{1}] (Max est. {2} MB){3} {4}" -f ($i + 1), $item.Kind, $item.SizeMB, $rbTag, $item.Title) -ForegroundColor White
+            Write-Host ("  [{0}] [{1}] (Max est. {2} MB){3} {4}" -f ($i + 1), $item.Kind, $item.SizeMB, $rbTag, $item.Title) -ForegroundColor Gray
             if ($activeRemote.Count -gt 0 -and $item.Title -match '(?i)\b(net|wifi|wi-fi|wireless|ethernet|lan)\b') {
                 Write-Host "      Note: Network driver while VPN/remote session is active." -ForegroundColor Yellow
             }
@@ -1078,7 +1131,7 @@ try {
                 [void]$dlColl.Add($item.Update)
             }
 
-            Write-Host "`nDownloading approved updates (do not close this window)..." -ForegroundColor Cyan
+            Write-Host "`nDownloading approved updates (do not close this window)..." -ForegroundColor Gray
             $downloader = $session.CreateUpdateDownloader()
             $downloader.Updates = $dlColl
             $dlResult = $downloader.Download()
@@ -1099,16 +1152,16 @@ try {
             }
 
             if ($instColl.Count -gt 0) {
-                Write-Host "Installing $($instColl.Count) downloaded update(s) (DO NOT close or reboot PC)..." -ForegroundColor Cyan
+                Write-Host "Installing $($instColl.Count) downloaded update(s) (DO NOT close or reboot PC)..." -ForegroundColor White
                 $installer = $session.CreateUpdateInstaller()
                 $installer.Updates = $instColl
                 $instResult = $installer.Install()
 
-                Write-Host "`n--- INSTALL RESULTS ---" -ForegroundColor Cyan
+                Write-Host "`n--- INSTALL RESULTS ---" -ForegroundColor White
                 for ($i = 0; $i -lt $instColl.Count; $i++) {
                     $inRes = $instResult.GetUpdateResult($i)
                     $statusText = Get-UpdateResultText $inRes.ResultCode
-                    $color = if ($inRes.ResultCode -eq 2) { "Green" } elseif ($inRes.ResultCode -eq 3) { "Yellow" } else { "Red" }
+                    $color = if ($inRes.ResultCode -eq 2) { "White" } elseif ($inRes.ResultCode -eq 3) { "Yellow" } else { "Red" }
                     $hrNote = ""
                     if ($inRes.ResultCode -ge 3) {
                         $hrNote = (" (0x{0:X8})" -f ($inRes.HResult -band 0xFFFFFFFFL))
@@ -1127,7 +1180,7 @@ try {
     }
 
     Ensure-Explorer
-    Write-Host "`n=== UPDATER FINISHED ===" -ForegroundColor Green
+    Write-Host "`n=== UPDATER FINISHED ===" -ForegroundColor White
     if ($needReboot) {
         Write-Host "ACTION NEEDED: Restart PC (Option 11 in main menu) to finish applying updates." -ForegroundColor Yellow
     }
@@ -1162,7 +1215,7 @@ try {
 
 $closeWaitSec = if ($timedOut) { 15 } else { 60 }
 Write-Host "Log saved to: $LogPath" -ForegroundColor DarkGray
-Write-Host "Lock released. Window will auto-close in $closeWaitSec seconds (press any key to close now)..." -ForegroundColor Cyan
+Write-Host "Lock released. Window will auto-close in $closeWaitSec seconds (press any key to close now)..." -ForegroundColor Gray
 $closeSw = [System.Diagnostics.Stopwatch]::StartNew()
 while ($closeSw.Elapsed.TotalSeconds -lt $closeWaitSec) {
     try {
@@ -1180,11 +1233,11 @@ while ($closeSw.Elapsed.TotalSeconds -lt $closeWaitSec) {
 
     try {
         Set-Content -LiteralPath $bgScript -Value $updateScript -Encoding ASCII -Force -ErrorAction Stop
-        $child = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$bgScript`"" -Verb RunAs -PassThru -ErrorAction Stop
+        $child = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$bgScript`"" -WorkingDirectory $StateDir -PassThru -ErrorAction Stop
         if ($child) {
             Set-Content -LiteralPath $PidFile -Value "$($child.Id)" -Encoding ASCII -Force -ErrorAction SilentlyContinue
         }
-        Write-Host "Safe background updater launched in a separate window!" -ForegroundColor Green
+        Write-Host "Safe background updater launched in a separate window." -ForegroundColor White
         Write-Host "Closing this menu after 5m timeout will NOT interrupt it." -ForegroundColor DarkGray
     } catch {
         Write-Host "Failed to launch background updater: $($_.Exception.Message)" -ForegroundColor Red
@@ -1192,37 +1245,41 @@ while ($closeSw.Elapsed.TotalSeconds -lt $closeWaitSec) {
     }
 }
 
-# 10. Main Menu Loop
+# 10. Main Menu Loop (Scheme B: Minimalist Monochrome Black/White/Gray)
 while ($true) {
     Clear-Host
-    Write-Host "-------------------------------------------------------" -ForegroundColor Cyan
-    Write-Host " T H E   O N E   S Y S T E M S   v2.4" -ForegroundColor Cyan
-    Write-Host " Authorized Operations Terminal (Final Safe Edition)" -ForegroundColor DarkGray
-    Write-Host "-------------------------------------------------------" -ForegroundColor Cyan
+    Write-Host "-------------------------------------------------------" -ForegroundColor DarkGray
+    Write-Host " T H E   O N E   S Y S T E M S   " -ForegroundColor White -NoNewline
+    Write-Host $ScriptVersion -ForegroundColor Gray
+    Write-Host " Authorized Operations Terminal" -ForegroundColor DarkGray
+    Write-Host " Updated: $BuildUpdatedAt" -ForegroundColor Gray
+    Write-Host "-------------------------------------------------------" -ForegroundColor DarkGray
     Write-Host ""
-    Write-Host "[1]  Reactivate THE ONE PC Authorized Windows" -ForegroundColor Green
-    Write-Host "[2]  Reactivate THE ONE PC Office" -ForegroundColor Green
-    Write-Host "[3]  Full THE ONE Activation Suite (ORI KM)" -ForegroundColor Green
-    Write-Host "[4]  THE ONE PC Optimization (Clear Temp & Cache)" -ForegroundColor Green
-    Write-Host "[5]  Install Essential Apps (WinGet)" -ForegroundColor Green
-    Write-Host "[6]  Remove Bloatware, Copilot & Optional OneDrive" -ForegroundColor Green
-    Write-Host "[7]  Enable MM Agent & Safe Optimization Suite" -ForegroundColor Green
-    Write-Host "[8]  Safe Driver, WU & App Updater (Preview, BG)" -ForegroundColor Cyan
-    Write-Host "[9]  One-Click ALL Optimizations (Modules 4 + 6 + 7)" -ForegroundColor Magenta
-    Write-Host "[10] Disable Smart App Control (Win11 22H2+, Irreversible!)" -ForegroundColor Yellow
-    Write-Host "[11] Restart PC Safely (Update Guard + Confirm)" -ForegroundColor Red
-    Write-Host "[0]  Exit Terminal" -ForegroundColor DarkGray
-    Write-Host "-------------------------------------------------------" -ForegroundColor Cyan
+    Write-MenuItem -Key "1"  -Label "Reactivate THE ONE PC Authorized Windows"
+    Write-MenuItem -Key "2"  -Label "Reactivate THE ONE PC Office"
+    Write-MenuItem -Key "3"  -Label "Full THE ONE Activation Suite (ORI KM)"
+    Write-MenuItem -Key "4"  -Label "THE ONE PC Optimization (Clear Temp & Cache)"
+    Write-MenuItem -Key "5"  -Label "Install Essential Apps (WinGet)"
+    Write-MenuItem -Key "6"  -Label "Remove Bloatware, Copilot & Optional OneDrive"
+    Write-MenuItem -Key "7"  -Label "Enable MM Agent & Safe Optimization Suite"
+    Write-MenuItem -Key "8"  -Label "Safe Driver, WU & App Updater (Preview, BG)"
+    Write-MenuItem -Key "9"  -Label "One-Click ALL Optimizations (Modules 4 + 6 + 7)"
+    Write-MenuItem -Key "10" -Label "Disable Smart App Control (Win11 22H2+, Irreversible!)" -KeyColor Yellow -LabelColor Yellow
+    Write-MenuItem -Key "11" -Label "Restart PC Safely (Update Guard + Confirm)" -KeyColor Red -LabelColor Red
+    Write-MenuItem -Key "0"  -Label "Exit Terminal" -KeyColor DarkGray -LabelColor DarkGray
+    Write-Host "-------------------------------------------------------" -ForegroundColor DarkGray
 
     Show-BottomLogo
-    $rawChoice = Read-ConsoleInput -Prompt "> Select module: " -Timeout $DefaultTimeoutSec
+    $rawChoice = Read-ConsoleInput -Prompt "> Select module: " -Timeout $DefaultTimeoutSec -PromptColor White
     Clear-BottomLogo
     if ($null -eq $rawChoice) { exit }
     $choice = $rawChoice.Trim()
+    $ranAction = $false
 
     switch ($choice) {
         '1' {
-            Write-Host "Activating Windows via MAS HWID..." -ForegroundColor Yellow
+            $ranAction = $true
+            Write-Host "Activating Windows via MAS HWID..." -ForegroundColor Gray
             try {
                 $scriptText = irm -Uri "https://get.activated.win" -UseBasicParsing -ErrorAction Stop
                 if ([string]::IsNullOrWhiteSpace($scriptText)) {
@@ -1237,7 +1294,8 @@ while ($true) {
             }
         }
         '2' {
-            Write-Host "Activating Office via MAS Ohook..." -ForegroundColor Yellow
+            $ranAction = $true
+            Write-Host "Activating Office via MAS Ohook..." -ForegroundColor Gray
             try {
                 $scriptText = irm -Uri "https://get.activated.win" -UseBasicParsing -ErrorAction Stop
                 if ([string]::IsNullOrWhiteSpace($scriptText)) {
@@ -1252,7 +1310,8 @@ while ($true) {
             }
         }
         '3' {
-            Write-Host "Downloading and executing Ohook_Activation_AIO.cmd from GitHub..." -ForegroundColor Yellow
+            $ranAction = $true
+            Write-Host "Downloading and executing Ohook_Activation_AIO.cmd from GitHub..." -ForegroundColor Gray
             $cmdPath = Join-Path $env:TEMP "Ohook_Activation_AIO.cmd"
             try {
                 Invoke-WebRequest -Uri "https://raw.githubusercontent.com/alvinliew88/km/main/Ohook_Activation_AIO.cmd" -OutFile $cmdPath -UseBasicParsing -ErrorAction Stop
@@ -1273,9 +1332,11 @@ while ($true) {
             }
         }
         '4' {
+            $ranAction = $true
             Clear-TempFilesSafely
         }
         '5' {
+            $ranAction = $true
             if (-not (Get-Command "winget" -ErrorAction SilentlyContinue)) {
                 Write-Host "WinGet is not available on this PC. Update 'App Installer' from Microsoft Store first." -ForegroundColor Red
             } else {
@@ -1289,66 +1350,72 @@ while ($true) {
                     "VideoLAN.VLC",
                     "WhatsApp.WhatsApp"
                 )
-                Write-Host "Installing Essential Apps (Chrome, 7-Zip, VLC, WhatsApp)..." -ForegroundColor Yellow
+                Write-Host "Installing Essential Apps (Chrome, 7-Zip, VLC, WhatsApp)..." -ForegroundColor Gray
                 foreach ($appId in $apps) {
                     $installArgs = @("install", "-e", "--id", $appId, "--accept-source-agreements", "--accept-package-agreements")
                     if ($hasNonInt) { $installArgs += "--disable-interactivity" }
-                    Write-Host "-> $appId" -ForegroundColor Cyan
+                    Write-Host "-> $appId" -ForegroundColor White
                     try {
                         $global:LASTEXITCODE = 0
                         & winget @installArgs
                         if ($LASTEXITCODE -ne 0) {
-                            Write-Host "   Note: $appId returned exit code $LASTEXITCODE (may already be installed or failed)." -ForegroundColor Yellow
+                            $hexCode = ("0x{0:X8}" -f ($LASTEXITCODE -band 0xFFFFFFFFL))
+                            Write-Host "   Note: $appId returned exit code $LASTEXITCODE ($hexCode; may already be installed or failed)." -ForegroundColor Yellow
                         }
                     } catch {
                         Write-Host "   Failed to install $($appId): $($_.Exception.Message)" -ForegroundColor Red
                     }
                 }
-                Write-Host "Essential Apps step finished." -ForegroundColor Green
+                Write-Host "Essential Apps step finished." -ForegroundColor White
             }
         }
         '6' {
+            $ranAction = $true
             Write-Host "Make sure this PC does NOT rely on OneDrive to sync Desktop/Documents/Pictures." -ForegroundColor Yellow
-            $odAns = Read-ConsoleInput -Prompt "[Y] Remove Copilot+Social+OneDrive | [S] Skip OneDrive | [N] Cancel: " -Timeout $DefaultTimeoutSec
+            $odAns = Read-ConsoleInput -Prompt "[Y] Remove Copilot+Social+OneDrive | [S] Skip OneDrive | [N] Cancel: " -Timeout $DefaultTimeoutSec -PromptColor Gray
             if ($null -eq $odAns) { exit }
             $odAns = $odAns.Trim().ToUpper()
             if ($odAns -eq 'Y') {
                 Run-BloatwareRemoval -RemoveOneDrive $true
-                Write-Host "Selected bloatware, Copilot, and OneDrive cleanup finished." -ForegroundColor Green
+                Write-Host "Selected bloatware, Copilot, and OneDrive cleanup finished." -ForegroundColor White
             } elseif ($odAns -eq 'S') {
                 Run-BloatwareRemoval -RemoveOneDrive $false
-                Write-Host "Selected bloatware and Copilot cleanup finished (OneDrive kept)." -ForegroundColor Green
+                Write-Host "Selected bloatware and Copilot cleanup finished (OneDrive kept)." -ForegroundColor White
             } else {
                 Write-Host "Cancelled." -ForegroundColor DarkGray
             }
         }
         '7' {
+            $ranAction = $true
             Clear-Host
             Run-OptimizationSuite
         }
         '8' {
+            $ranAction = $true
             Start-SafeBackgroundUpdater
         }
         '9' {
+            $ranAction = $true
             Write-Host "Make sure this PC does NOT rely on OneDrive to sync Desktop/Documents/Pictures." -ForegroundColor Yellow
-            $odAns9 = Read-ConsoleInput -Prompt "[Y] Include OneDrive removal | [S] Keep OneDrive | [N] Cancel: " -Timeout $DefaultTimeoutSec
+            $odAns9 = Read-ConsoleInput -Prompt "[Y] Include OneDrive removal | [S] Keep OneDrive | [N] Cancel: " -Timeout $DefaultTimeoutSec -PromptColor Gray
             if ($null -eq $odAns9) { exit }
             $odAns9 = $odAns9.Trim().ToUpper()
             if ($odAns9 -eq 'Y' -or $odAns9 -eq 'S') {
                 Clear-Host
-                Write-Host "--- STEP 1: CLEARING SYSTEM TEMP FILES (SAFE) ---" -ForegroundColor Yellow
+                Write-Host "--- STEP 1: CLEARING SYSTEM TEMP FILES (SAFE) ---" -ForegroundColor White
                 Clear-TempFilesSafely
                 Write-Host ""
-                Write-Host "--- STEP 2: REMOVING BLOATWARE & COPILOT ---" -ForegroundColor Yellow
+                Write-Host "--- STEP 2: REMOVING BLOATWARE & COPILOT ---" -ForegroundColor White
                 Run-BloatwareRemoval -RemoveOneDrive ($odAns9 -eq 'Y')
                 Write-Host ""
-                Write-Host "--- STEP 3: SAFE SYSTEM OPTIMIZATION ---" -ForegroundColor Yellow
+                Write-Host "--- STEP 3: SAFE SYSTEM OPTIMIZATION ---" -ForegroundColor White
                 Run-OptimizationSuite
             } else {
                 Write-Host "Cancelled." -ForegroundColor DarkGray
             }
         }
         '10' {
+            $ranAction = $true
             $buildNum = 0
             try {
                 $buildNum = [int](Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue).CurrentBuildNumber
@@ -1363,11 +1430,11 @@ while ($true) {
                     if ($null -ne $prop) { $currentSac = $prop.VerifiedAndReputablePolicyState }
                 }
                 if ($currentSac -eq 0) {
-                    Write-Host "Smart App Control is already Off (0)." -ForegroundColor Green
+                    Write-Host "Smart App Control is already Off (0)." -ForegroundColor White
                 } else {
                     Write-Host "WARNING: Turning Smart App Control OFF on Windows 11 is traditionally IRREVERSIBLE." -ForegroundColor Red
                     Write-Host "Re-enabling it may require resetting or reinstalling Windows." -ForegroundColor Yellow
-                    $sacConfirm = Read-ConsoleInput -Prompt "Type YES to disable Smart App Control (anything else cancels): " -Timeout $DefaultTimeoutSec
+                    $sacConfirm = Read-ConsoleInput -Prompt "Type YES to disable Smart App Control (anything else cancels): " -Timeout $DefaultTimeoutSec -PromptColor Gray
                     if ($null -eq $sacConfirm) { exit }
                     if ($sacConfirm.Trim().ToUpper() -eq 'YES') {
                         try {
@@ -1377,12 +1444,12 @@ while ($true) {
                                 $global:LASTEXITCODE = 0
                                 & CiTool.exe -r 2>&1 | Out-Null
                                 if ($LASTEXITCODE -eq 0) {
-                                    Write-Host "Code Integrity policy refreshed via CiTool.exe -r." -ForegroundColor Green
+                                    Write-Host "Code Integrity policy refreshed via CiTool.exe -r." -ForegroundColor White
                                 } else {
                                     Write-Host "CiTool.exe -r returned exit code $LASTEXITCODE; a restart may be needed." -ForegroundColor Yellow
                                 }
                             }
-                            Write-Host "Smart App Control registry set to Off (0)." -ForegroundColor Green
+                            Write-Host "Smart App Control registry set to Off (0)." -ForegroundColor White
                             Write-Host "Note: Windows Security UI or active enforcement may still require a restart." -ForegroundColor DarkGray
                         } catch {
                             Write-Host "Failed to update Smart App Control registry: $($_.Exception.Message)" -ForegroundColor Red
@@ -1399,10 +1466,10 @@ while ($true) {
                 Write-Host "RESTART BLOCKED: Active update or installer detected!" -ForegroundColor Red
                 Write-Host "Busy items: $($busy -join ', ')" -ForegroundColor Yellow
                 Write-Host "Interrupting updates can cause rollback, missing taskbar, or BSOD." -ForegroundColor Yellow
-                Write-Host "Wait until all updates complete, then try Option [11] again." -ForegroundColor Cyan
+                Write-Host "Wait until all updates complete, then try Option [11] again." -ForegroundColor Gray
             } else {
                 Write-Host "Save all open documents and close important work before restarting." -ForegroundColor Yellow
-                $rbConfirm = Read-ConsoleInput -Prompt "Type YES to restart this PC now (anything else cancels): " -Timeout $DefaultTimeoutSec
+                $rbConfirm = Read-ConsoleInput -Prompt "Type YES to restart this PC now (anything else cancels): " -Timeout $DefaultTimeoutSec -PromptColor Gray
                 if ($null -eq $rbConfirm) { exit }
                 if ($rbConfirm.Trim().ToUpper() -eq 'YES') {
                     Write-Host "Initiating safe system restart..." -ForegroundColor Red
@@ -1420,9 +1487,11 @@ while ($true) {
     }
 
     if ($choice -ne '11' -and $choice -ne '0') {
-        Ensure-ExplorerRunning
-        Write-Host "`nOperation finished." -ForegroundColor Cyan
-        $returnWait = Read-ConsoleInput -Prompt "Press Enter to return to Main Menu... (5m timeout)" -Timeout $DefaultTimeoutSec
+        if ($ranAction) {
+            Ensure-ExplorerRunning
+            Write-Host "`nOperation finished." -ForegroundColor Gray
+        }
+        $returnWait = Read-ConsoleInput -Prompt "Press Enter to return to Main Menu... (5m timeout)" -Timeout $DefaultTimeoutSec -PromptColor DarkGray
         if ($null -eq $returnWait) { exit }
     }
 }
