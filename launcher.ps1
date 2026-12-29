@@ -1,15 +1,15 @@
 # ==============================================================================
-# THE ONE SYSTEMS - Authorized Operations Terminal v2.1 (ASCII Safe Edition)
+# THE ONE SYSTEMS - Authorized Operations Terminal v2.2 (Final Hardened ASCII)
 # ==============================================================================
 
-# Global settings and state paths
-$LauncherUrl = "https://raw.githubusercontent.com/alvinliew88/km/main/launcher.ps1"
-$StateDir    = Join-Path $env:ProgramData "TheOneSystems"
-$PidFile     = Join-Path $StateDir "updater.pid"
-$BgScript    = Join-Path $StateDir "bg_updater.ps1"
+# Global settings and paths
+$LauncherUrl       = "https://raw.githubusercontent.com/alvinliew88/km/main/launcher.ps1"
+$StateDir          = Join-Path $env:ProgramData "TheOneSystems"
+$PidFile           = Join-Path $StateDir "updater.pid"
 $DefaultTimeoutSec = 300
+$ExpectedAuthCode  = "8888"
 
-# Enable TLS 1.2 (and TLS 1.3 if supported by this .NET runtime)
+# Enable TLS 1.2 (and TLS 1.3 if available in current .NET runtime)
 try {
     $secProto = [Net.SecurityProtocolType]::Tls12
     try { $secProto = $secProto -bor [Net.SecurityProtocolType]::Tls13 } catch {}
@@ -27,14 +27,15 @@ try {
     }
 } catch {}
 
-# 2. Enforce Administrator elevation (prefers local file if testing locally)
+# 2. Enforce Administrator elevation (preserves TLS 1.2 for remote launcher)
 $currentPrincipal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     try {
         if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
             Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" -Verb RunAs -ErrorAction Stop
         } else {
-            Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"irm -Uri '$LauncherUrl' -UseBasicParsing | iex`"" -Verb RunAs -ErrorAction Stop
+            $remoteCmd = "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; irm -Uri '$LauncherUrl' -UseBasicParsing | iex"
+            Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"$remoteCmd`"" -Verb RunAs -ErrorAction Stop
         }
     } catch {
         Write-Host "Administrator elevation was cancelled or failed: $($_.Exception.Message)" -ForegroundColor Red
@@ -64,7 +65,7 @@ public class TopWindowAPI {
     }
 } catch {}
 
-# 4. Safe timeout input listener (filters control keys, supports password mask)
+# 4. Safe monotonic-timer input listener (filters control keys, password mask)
 function Read-ConsoleInput {
     param (
         [string]$Prompt,
@@ -79,17 +80,20 @@ function Read-ConsoleInput {
     } catch {
         # Fallback for redirected or non-interactive hosts
         if ($IsPassword) {
-            $sec = Read-Host -Prompt $Prompt -AsSecureString
-            $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-            try { return [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
-            finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+            try {
+                $sec = Read-Host -Prompt $Prompt -AsSecureString
+                if ($null -eq $sec) { return $null }
+                $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+                try { return [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
+                finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+            } catch { return $null }
         }
-        return (Read-Host -Prompt $Prompt)
+        try { return (Read-Host -Prompt $Prompt) } catch { return $null }
     }
 
     Write-Host $Prompt -NoNewline
     $inputStr = ""
-    $start = Get-Date
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
     while ($true) {
         try {
@@ -108,14 +112,14 @@ function Read-ConsoleInput {
                     if ($IsPassword) { Write-Host "*" -NoNewline }
                     else { Write-Host $key.KeyChar -NoNewline }
                 }
-                $start = Get-Date
+                $sw.Restart()
             }
         } catch {
             Write-Host ""
-            return (Read-Host -Prompt $Prompt)
+            try { return (Read-Host -Prompt $Prompt) } catch { return $null }
         }
 
-        if ((Get-Date).Subtract($start).TotalSeconds -ge $Timeout) {
+        if ($sw.Elapsed.TotalSeconds -ge $Timeout) {
             Write-Host ""
             return $null
         }
@@ -123,25 +127,73 @@ function Read-ConsoleInput {
     }
 }
 
-# 5. Minimal PIN / Password gate (change value below if deploying publicly)
+# 5. Minimal PIN / Password gate (change $ExpectedAuthCode above if desired)
 Clear-Host
-$ExpectedAuthCode = "8888"
 $authCode = Read-ConsoleInput -Prompt "$ " -Timeout $DefaultTimeoutSec -IsPassword
 if ($null -eq $authCode -or $authCode -ne $ExpectedAuthCode) {
     exit
 }
 
-# 6. Helper functions: update conflict guard and taskbar safety
+# 6. Safety helpers: state dir ACL, update busy guard, taskbar & temp safety
+function Ensure-SafeStateDir {
+    if (Test-Path -LiteralPath $StateDir) {
+        if (-not (Test-Path -LiteralPath $StateDir -PathType Container)) {
+            throw "State path exists as a file instead of a directory: $StateDir"
+        }
+    } else {
+        New-Item -Path $StateDir -ItemType Directory -Force -ErrorAction Stop | Out-Null
+    }
+
+    $dirItem = Get-Item -LiteralPath $StateDir -Force -ErrorAction Stop
+    if ($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "State directory is a symlink/junction; aborting for safety: $StateDir"
+    }
+
+    # Restrict write access to SYSTEM and Administrators (language-independent SIDs)
+    try {
+        $acl = Get-Acl -LiteralPath $StateDir -ErrorAction Stop
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($rule in @($acl.Access)) {
+            [void]$acl.RemoveAccessRule($rule)
+        }
+        $sidSys   = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
+        $sidAdmin = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
+        $sidUsers = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-545")
+        $inh      = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit,ObjectInherit"
+        $prop     = [System.Security.AccessControl.PropagationFlags]::None
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidSys, "FullControl", $inh, $prop, "Allow")))
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidAdmin, "FullControl", $inh, $prop, "Allow")))
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidUsers, "ReadAndExecute", $inh, $prop, "Allow")))
+        Set-Acl -LiteralPath $StateDir -AclObject $acl -ErrorAction Stop
+    } catch {}
+}
+
 function Test-SystemUpdateBusy {
+    param (
+        [switch]$IncludeWU
+    )
+
     $reasons = New-Object System.Collections.Generic.List[string]
 
-    # Check active background updater PID file created by Option [8]
-    if (Test-Path -LiteralPath $PidFile) {
+    # Check active Option [8] background updater mutex
+    $chkMutex = $null
+    try {
+        if ([System.Threading.Mutex]::TryOpenExisting("Global\TheOneSystems_UpdaterLock", [ref]$chkMutex)) {
+            [void]$reasons.Add("Option [8] Background Updater (Active Lock)")
+        }
+    } catch [System.UnauthorizedAccessException] {
+        [void]$reasons.Add("Option [8] Background Updater (Active Lock)")
+    } catch {} finally {
+        if ($null -ne $chkMutex) { $chkMutex.Dispose() }
+    }
+
+    # Check PID file as secondary guard
+    if (($reasons.Count -eq 0) -and (Test-Path -LiteralPath $PidFile)) {
         $rawPid = (Get-Content -LiteralPath $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
         $parsedPid = 0
         if ($rawPid -and [int]::TryParse($rawPid.Trim(), [ref]$parsedPid)) {
             $proc = Get-Process -Id $parsedPid -ErrorAction SilentlyContinue
-            if ($proc) {
+            if ($proc -and $proc.ProcessName -match '(?i)^powershell|^pwsh') {
                 [void]$reasons.Add("Option [8] Background Updater (PID $parsedPid)")
             } else {
                 Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
@@ -152,27 +204,54 @@ function Test-SystemUpdateBusy {
     }
 
     # Check OS servicing and driver install worker processes
-    $busyNames = @("TiWorker", "drvinst", "wusa", "DISM", "setuphost", "ModernSetupHost")
+    $busyNames = @("TiWorker", "drvinst", "wusa", "DISM", "dismhost", "setuphost", "ModernSetupHost")
     foreach ($name in $busyNames) {
         if (Get-Process -Name $name -ErrorAction SilentlyContinue) {
             [void]$reasons.Add($name)
         }
     }
 
-    # Ignore idle msiexec /V service process; flag only active MSI installs
+    # Check active MSI execution mutex (exact signal for running MSI transaction)
+    $msiMutex = $null
+    $msiBusy  = $false
     try {
-        $msiProcs = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='msiexec.exe'" -ErrorAction SilentlyContinue)
-        foreach ($mp in $msiProcs) {
-            $cmd = [string]$mp.CommandLine
-            if ($cmd -and ($cmd -notmatch '(?i)\s/V\s*$')) {
-                [void]$reasons.Add("msiexec (Active Installer)")
-                break
+        if ([System.Threading.Mutex]::TryOpenExisting("Global\_MSIExecute", [ref]$msiMutex)) {
+            $msiBusy = $true
+        }
+    } catch [System.UnauthorizedAccessException] {
+        $msiBusy = $true
+    } catch {} finally {
+        if ($null -ne $msiMutex) { $msiMutex.Dispose() }
+    }
+
+    if (-not $msiBusy) {
+        try {
+            $msiProcs = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='msiexec.exe'" -ErrorAction SilentlyContinue)
+            foreach ($mp in $msiProcs) {
+                $cmd = [string]$mp.CommandLine
+                if ($cmd -and ($cmd -match '(?i)\s(/i|/x|/p|/update|/uninstall|/package|/a|/f[pomesdcvau]*)\b')) {
+                    $msiBusy = $true
+                    break
+                }
             }
-        }
-    } catch {
-        if ((@(Get-Process -Name "msiexec" -ErrorAction SilentlyContinue)).Count -gt 1) {
-            [void]$reasons.Add("msiexec (Multiple Instances)")
-        }
+        } catch {}
+    }
+    if ($msiBusy) {
+        [void]$reasons.Add("msiexec (Active Installer)")
+    }
+
+    # Optional authoritative check against Windows Update installer
+    if ($IncludeWU) {
+        try {
+            $wuSvc = Get-Service -Name "wuauserv" -ErrorAction SilentlyContinue
+            if ($wuSvc -and $wuSvc.Status -eq 'Running') {
+                $wuSession = New-Object -ComObject Microsoft.Update.Session
+                $wuInst = $wuSession.CreateUpdateInstaller()
+                if ($wuInst.IsBusy) {
+                    [void]$reasons.Add("Windows Update Installer (IsBusy)")
+                }
+            }
+        } catch {}
     }
 
     return ,$reasons.ToArray()
@@ -180,7 +259,7 @@ function Test-SystemUpdateBusy {
 
 function Set-AutoRestartShellEnabled {
     $winlogonPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
-    if (Test-Path $winlogonPath) {
+    if (Test-Path -Path $winlogonPath) {
         Set-ItemProperty -Path $winlogonPath -Name "AutoRestartShell" -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
     }
 }
@@ -192,8 +271,8 @@ function Get-SessionExplorer {
 
 function Start-ExplorerUnelevatedFallback {
     $explorerPath = Join-Path $env:WINDIR "explorer.exe"
+    $runasPath = Join-Path $env:WINDIR "System32\runas.exe"
     try {
-        $runasPath = Join-Path $env:WINDIR "System32\runas.exe"
         if (Test-Path -LiteralPath $runasPath) {
             Start-Process -FilePath $runasPath -ArgumentList "/trustlevel:0x20000 `"$explorerPath`"" -WindowStyle Hidden -ErrorAction Stop
             Start-Sleep -Seconds 3
@@ -212,7 +291,6 @@ function Ensure-ExplorerRunning {
     if ((Get-SessionExplorer).Count -gt 0) {
         return
     }
-    # Give Winlogon a short grace window first (avoid racing driver resets)
     Start-Sleep -Seconds 3
     if ((Get-SessionExplorer).Count -gt 0) {
         return
@@ -226,7 +304,7 @@ function Ensure-ExplorerRunning {
 function Restart-ExplorerSafely {
     Set-AutoRestartShellEnabled
 
-    $busy = Test-SystemUpdateBusy
+    $busy = Test-SystemUpdateBusy -IncludeWU
     if ($busy.Count -gt 0) {
         Write-Host "Active update/installer detected ($($busy -join ', '))." -ForegroundColor Yellow
         Write-Host "Skipping Explorer restart to prevent losing Taskbar." -ForegroundColor Yellow
@@ -259,24 +337,48 @@ function Restart-ExplorerSafely {
     }
 }
 
+function Test-SafeTempDir {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    try { $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\') } catch { return $false }
+    if ($full.Length -lt 6) { return $false }
+    if ($full -match '^[A-Za-z]:$') { return $false }
+    if ($full -notmatch '(?i)\\temp($|\\)') { return $false }
+    if (-not (Test-Path -LiteralPath $full -PathType Container)) { return $false }
+    return $true
+}
+
 function Clear-TempFilesSafely {
-    $busy = Test-SystemUpdateBusy
+    $busy = Test-SystemUpdateBusy -IncludeWU
     if ($busy.Count -gt 0) {
         Write-Host "Active update/installer detected ($($busy -join ', '))." -ForegroundColor Yellow
         Write-Host "Skipping Temp cleanup to avoid deleting active installer files." -ForegroundColor Yellow
         return
     }
-    Write-Host "Clearing System Temp Files..." -ForegroundColor Yellow
-    Remove-Item -Path "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path "$env:windir\Temp\*" -Recurse -Force -ErrorAction SilentlyContinue
+
+    Write-Host "Clearing System Temp Files (safe mode)..." -ForegroundColor Yellow
+    $targets = @($env:TEMP, (Join-Path $env:windir "Temp"))
+    foreach ($dir in $targets) {
+        if (-not (Test-SafeTempDir -Path $dir)) {
+            Write-Host "Skipped invalid or unsafe temp path: $dir" -ForegroundColor DarkGray
+            continue
+        }
+        $items = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)
+        foreach ($it in $items) {
+            if ($it.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                continue
+            }
+            Remove-Item -LiteralPath $it.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
     Write-Host "Temp Cleanup Complete." -ForegroundColor Green
 }
 
 # 7. Core Optimization Suite (SysMain and WSearch intentionally preserved)
 function Run-OptimizationSuite {
-    Write-Host "===================================================" -ForegroundColor Cyan
-    Write-Host "   THE ONE SYSTEMS - Safe Optimization Suite v2.1  " -ForegroundColor Cyan
-    Write-Host "===================================================" -ForegroundColor Cyan
+    Write-Host "=======================================================" -ForegroundColor Cyan
+    Write-Host "   THE ONE SYSTEMS - Safe Optimization Suite v2.2      " -ForegroundColor Cyan
+    Write-Host "=======================================================" -ForegroundColor Cyan
 
     Write-Host "[1/4] Enabling MMAgent Memory Compression..." -ForegroundColor Green
     if (Get-Command "Enable-MMAgent" -ErrorAction SilentlyContinue) {
@@ -298,15 +400,18 @@ function Run-OptimizationSuite {
         Set-Service -Name "DiagTrack" -StartupType Disabled -ErrorAction SilentlyContinue
     }
     $diagPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection"
-    if (-not (Test-Path $diagPath)) { New-Item -Path $diagPath -Force -ErrorAction SilentlyContinue | Out-Null }
+    if (-not (Test-Path -Path $diagPath)) {
+        New-Item -Path $diagPath -Force -ErrorAction SilentlyContinue | Out-Null
+    }
     Set-ItemProperty -Path $diagPath -Name "AllowTelemetry" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
 
     Write-Host "[3/4] Applying Performance Visual Effects..." -ForegroundColor Green
-    $vfxPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects"
+    $vfxPath  = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects"
     $deskPath = "HKCU:\Control Panel\Desktop"
-    $advPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
-    if (-not (Test-Path $vfxPath)) { New-Item -Path $vfxPath -Force -ErrorAction SilentlyContinue | Out-Null }
-    if (-not (Test-Path $advPath)) { New-Item -Path $advPath -Force -ErrorAction SilentlyContinue | Out-Null }
+    $advPath  = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+    if (-not (Test-Path -Path $vfxPath))  { New-Item -Path $vfxPath -Force -ErrorAction SilentlyContinue | Out-Null }
+    if (-not (Test-Path -Path $deskPath)) { New-Item -Path $deskPath -Force -ErrorAction SilentlyContinue | Out-Null }
+    if (-not (Test-Path -Path $advPath))  { New-Item -Path $advPath -Force -ErrorAction SilentlyContinue | Out-Null }
     Set-ItemProperty -Path $vfxPath -Name "VisualFXSetting" -Value 3 -Type DWord -Force -ErrorAction SilentlyContinue
     Set-ItemProperty -Path $deskPath -Name "FontSmoothing" -Value "2" -Type String -Force -ErrorAction SilentlyContinue
     Set-ItemProperty -Path $advPath -Name "IconsOnly" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
@@ -315,9 +420,9 @@ function Run-OptimizationSuite {
     Write-Host "[4/4] Safely Restarting Explorer..." -ForegroundColor Green
     Restart-ExplorerSafely
 
-    Write-Host "===================================================" -ForegroundColor Cyan
-    Write-Host "   Optimization Complete!                          " -ForegroundColor Cyan
-    Write-Host "===================================================" -ForegroundColor Cyan
+    Write-Host "=======================================================" -ForegroundColor Cyan
+    Write-Host "   Optimization Complete!                              " -ForegroundColor Cyan
+    Write-Host "=======================================================" -ForegroundColor Cyan
 }
 
 # 8. Bloatware / Copilot / Optional OneDrive removal
@@ -328,9 +433,9 @@ function Run-BloatwareRemoval {
 
     Write-Host "Disabling Copilot Button & Policy..." -ForegroundColor Yellow
     $copilotPath = "HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot"
-    $advPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
-    if (-not (Test-Path $copilotPath)) { New-Item -Path $copilotPath -Force -ErrorAction SilentlyContinue | Out-Null }
-    if (-not (Test-Path $advPath)) { New-Item -Path $advPath -Force -ErrorAction SilentlyContinue | Out-Null }
+    $advPath     = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+    if (-not (Test-Path -Path $copilotPath)) { New-Item -Path $copilotPath -Force -ErrorAction SilentlyContinue | Out-Null }
+    if (-not (Test-Path -Path $advPath))     { New-Item -Path $advPath -Force -ErrorAction SilentlyContinue | Out-Null }
     Set-ItemProperty -Path $copilotPath -Name "TurnOffWindowsCopilot" -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
     Set-ItemProperty -Path $advPath -Name "ShowCopilotButton" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
 
@@ -339,54 +444,74 @@ function Run-BloatwareRemoval {
         Stop-Process -Name "OneDrive" -Force -ErrorAction SilentlyContinue
         Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "OneDrive" -ErrorAction SilentlyContinue
 
-        # Corrected architecture paths; run both independently if both exist
-        $onedrive64 = "$env:SystemRoot\System32\OneDriveSetup.exe"
-        $onedrive32 = "$env:SystemRoot\SysWOW64\OneDriveSetup.exe"
-        if (Test-Path -LiteralPath $onedrive64) {
-            Start-Process -FilePath $onedrive64 -ArgumentList "/uninstall" -Wait -NoNewWindow -ErrorAction SilentlyContinue
+        $onedrive64 = Join-Path $env:SystemRoot "System32\OneDriveSetup.exe"
+        $onedrive32 = Join-Path $env:SystemRoot "SysWOW64\OneDriveSetup.exe"
+        foreach ($odExe in @($onedrive64, $onedrive32)) {
+            if (Test-Path -LiteralPath $odExe) {
+                try {
+                    $odProc = Start-Process -FilePath $odExe -ArgumentList "/uninstall" -PassThru -ErrorAction Stop
+                    if (-not $odProc.WaitForExit(60000)) {
+                        Write-Host "OneDrive uninstaller is still finishing in background: $odExe" -ForegroundColor Yellow
+                    }
+                } catch {}
+            }
         }
-        if (Test-Path -LiteralPath $onedrive32) {
-            Start-Process -FilePath $onedrive32 -ArgumentList "/uninstall" -Wait -NoNewWindow -ErrorAction SilentlyContinue
-        }
-        Get-AppxPackage *OneDriveSync* -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
+        try {
+            Get-AppxPackage *OneDriveSync* -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
+        } catch {}
     } else {
         Write-Host "Keeping OneDrive untouched (safer if user syncs Desktop/Documents)." -ForegroundColor DarkGray
     }
 
     Write-Host "Removing Social Media Bloatware (TikTok, Instagram, Facebook)..." -ForegroundColor Yellow
-    Get-AppxPackage *TikTok* -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
-    Get-AppxPackage *Instagram* -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
-    Get-AppxPackage *Facebook* -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
+    foreach ($pattern in @("*TikTok*", "*Instagram*", "*Facebook*")) {
+        try {
+            Get-AppxPackage $pattern -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
+        } catch {}
+    }
 }
 
-# 9. Standalone background updater builder (plain ASCII .ps1, no EncodedCommand)
+# 9. Standalone background updater launcher (unique ASCII .ps1, mutex-locked)
 function Start-SafeBackgroundUpdater {
     $busyNow = Test-SystemUpdateBusy
-    if ($busyNow -match 'Option \[8\]') {
+    if (($busyNow -join '|') -match 'Option \[8\]') {
         Write-Host "Option [8] background updater is already running. Check the other PowerShell window." -ForegroundColor Yellow
         return
     }
 
     try {
-        if (-not (Test-Path -LiteralPath $StateDir)) {
-            New-Item -Path $StateDir -ItemType Directory -Force -ErrorAction Stop | Out-Null
-        }
+        Ensure-SafeStateDir
     } catch {
-        Write-Host "Failed to create updater directory ($StateDir): $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "Failed to prepare secure updater directory ($StateDir): $($_.Exception.Message)" -ForegroundColor Red
         return
     }
 
+    $randId   = [guid]::NewGuid().ToString("N").Substring(0, 8)
+    $bgScript = Join-Path $StateDir ("bg_updater_{0}.ps1" -f $randId)
+
     $updateScript = @'
-# THE ONE SYSTEMS - Safe Background Updater v2.1 (ASCII Only)
-$StateDir = Join-Path $env:ProgramData "TheOneSystems"
-$PidFile  = Join-Path $StateDir "updater.pid"
-$LogPath  = Join-Path $StateDir ("update_log_{0}.txt" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
+# THE ONE SYSTEMS - Safe Background Updater v2.2 (Hardened ASCII Only)
+$StateDir  = Join-Path $env:ProgramData "TheOneSystems"
+$PidFile   = Join-Path $StateDir "updater.pid"
+$LogPath   = Join-Path $StateDir ("update_log_{0}.txt" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
+$MutexName = "Global\TheOneSystems_UpdaterLock"
 
 try {
     $secProto = [Net.SecurityProtocolType]::Tls12
     try { $secProto = $secProto -bor [Net.SecurityProtocolType]::Tls13 } catch {}
     [Net.ServicePointManager]::SecurityProtocol = $secProto
 } catch {}
+
+function Read-SafeYesNo {
+    param([string]$Prompt)
+    try {
+        $ans = Read-Host -Prompt $Prompt
+        if ($null -eq $ans) { return "" }
+        return $ans.Trim().ToUpper()
+    } catch {
+        return ""
+    }
+}
 
 function Ensure-Explorer {
     $mySession = (Get-Process -Id $PID).SessionId
@@ -423,29 +548,44 @@ function Get-UpdateResultText {
     }
 }
 
-# Create PID lock and start log
-try {
-    if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -Path $StateDir -ItemType Directory -Force | Out-Null }
-    Set-Content -LiteralPath $PidFile -Value "$PID" -Encoding ASCII -Force
-} catch {}
-
-try { Start-Transcript -Path $LogPath -Force | Out-Null } catch {}
-
+# Acquire single-instance global mutex (handles abandoned lock after hard kill)
+$createdNew = $false
+$mutex      = $null
+$ownsLock   = $false
 $needReboot = $false
 
 try {
+    $mutex = New-Object System.Threading.Mutex($false, $MutexName, [ref]$createdNew)
+    try {
+        $ownsLock = $mutex.WaitOne(0, $false)
+    } catch [System.Threading.AbandonedMutexException] {
+        $ownsLock = $true
+    }
+
+    if (-not $ownsLock) {
+        Write-Host "Another instance of the Safe Updater is already running. Exiting duplicate window." -ForegroundColor Yellow
+        Start-Sleep -Seconds 3
+        return
+    }
+
+    try {
+        Set-Content -LiteralPath $PidFile -Value "$PID" -Encoding ASCII -Force -ErrorAction SilentlyContinue
+    } catch {}
+
+    try { Start-Transcript -Path $LogPath -Force | Out-Null } catch {}
+
     # Ensure Windows auto-restarts taskbar shell if Explorer crashes
     $winlogonPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
-    if (Test-Path $winlogonPath) {
+    if (Test-Path -Path $winlogonPath) {
         Set-ItemProperty -Path $winlogonPath -Name "AutoRestartShell" -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
     }
 
     Write-Host "=========================================================" -ForegroundColor Cyan
-    Write-Host "   THE ONE SYSTEMS - Safe Updater (WinGet + WU Filtered) " -ForegroundColor Cyan
+    Write-Host "   THE ONE SYSTEMS - Safe Updater v2.2 (WU Filtered)     " -ForegroundColor Cyan
     Write-Host "=========================================================" -ForegroundColor Cyan
     Write-Host "Closing the main launcher window will NOT stop this updater." -ForegroundColor DarkGray
 
-    # Safety Pre-checks: Laptop battery & OS disk free space
+    # Safety Pre-check: AC power (laptops)
     try {
         $batteries = @(Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue)
         if ($batteries.Count -gt 0 -and ($batteries | Where-Object { $_.BatteryStatus -eq 1 })) {
@@ -453,6 +593,7 @@ try {
         }
     } catch {}
 
+    # Safety Pre-check: OS drive free space
     try {
         $sysDrive = Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':')) -ErrorAction SilentlyContinue
         if ($sysDrive) {
@@ -464,14 +605,17 @@ try {
         }
     } catch {}
 
-    # Detect running VPN or remote tools
-    $remoteTools = @("openvpn", "openvpnconnect", "anydesk", "teamviewer", "rustdesk", "parsec", "tailscaled")
+    # Safety Pre-check: VPN / remote tools / incoming RDP session
+    $remoteTools = @("openvpn", "openvpnconnect", "wireguard", "anydesk", "teamviewer", "rustdesk", "parsec", "tailscaled", "zerotier-one_x64")
     $activeRemote = @()
     foreach ($rt in $remoteTools) {
         if (Get-Process -Name $rt -ErrorAction SilentlyContinue) { $activeRemote += $rt }
     }
+    if ($env:SESSIONNAME -and ($env:SESSIONNAME -match '^RDP-')) {
+        $activeRemote += "RDP-Session"
+    }
     if ($activeRemote.Count -gt 0) {
-        Write-Host "WARNING: Active VPN/Remote tool detected: $($activeRemote -join ', ')" -ForegroundColor Yellow
+        Write-Host "WARNING: Active VPN/Remote session detected: $($activeRemote -join ', ')" -ForegroundColor Yellow
         Write-Host "Upgrading VPN or network software/drivers may disconnect your session." -ForegroundColor Yellow
     }
 
@@ -480,7 +624,7 @@ try {
     if (-not (Get-Command "winget" -ErrorAction SilentlyContinue)) {
         Write-Host "WinGet is not installed on this PC. Skipping Step 1." -ForegroundColor Yellow
     } else {
-        $runWg = (Read-Host "Run WinGet upgrade --all now? [Y/N] (N skips to Windows/Driver check)").Trim().ToUpper()
+        $runWg = Read-SafeYesNo "Run WinGet upgrade --all now? [Y/N] (N skips to Windows/Driver check)"
         if ($runWg -eq 'Y') {
             $wgArgs = @("upgrade", "--all", "--accept-source-agreements", "--accept-package-agreements")
             $wgHelp = ""
@@ -489,6 +633,7 @@ try {
                 $wgArgs += "--disable-interactivity"
             }
             try {
+                $global:LASTEXITCODE = 0
                 & winget @wgArgs
                 if ($LASTEXITCODE -ne 0) {
                     Write-Host "WinGet exited with code $LASTEXITCODE (some apps may be up-to-date, in use, or need rerun after App Installer update)." -ForegroundColor Yellow
@@ -504,6 +649,12 @@ try {
 
     # --- STEP 2/2: Filtered Windows & Safe Driver Updates (Native COM API) ---
     Write-Host "`n=== [2/2] Safe Windows & Driver Check (Native Microsoft Update) ===" -ForegroundColor Yellow
+    $wuSvc = Get-Service -Name "wuauserv" -ErrorAction SilentlyContinue
+    if ($wuSvc -and $wuSvc.StartType -eq 'Disabled') {
+        Write-Host "Windows Update service (wuauserv) is Disabled on this PC. Skipping Step 2." -ForegroundColor Red
+        throw "WU_DISABLED"
+    }
+
     $session = New-Object -ComObject Microsoft.Update.Session
     $installerCheck = $session.CreateUpdateInstaller()
     if ($installerCheck.IsBusy) {
@@ -512,7 +663,7 @@ try {
     }
     if ($installerCheck.RebootRequiredBeforeInstallation) {
         Write-Host "WARNING: Windows requires a restart to finish a previous update first." -ForegroundColor Yellow
-        $cont = (Read-Host "Proceed checking anyway? [Y/N]").Trim().ToUpper()
+        $cont = Read-SafeYesNo "Proceed checking anyway? [Y/N]"
         if ($cont -ne 'Y') { throw "WU_REBOOT_FIRST" }
     }
 
@@ -528,7 +679,7 @@ try {
             $muReady = $true
         }
     } catch {
-        Write-Host "Microsoft Update service registration skipped (using default Windows Update): $($_.Exception.Message)" -ForegroundColor DarkGray
+        Write-Host "Microsoft Update opt-in skipped (using default Windows Update): $($_.Exception.Message)" -ForegroundColor DarkGray
     }
 
     $searcher = $session.CreateUpdateSearcher()
@@ -549,22 +700,26 @@ try {
     $safeList    = New-Object System.Collections.Generic.List[object]
     $skippedList = New-Object System.Collections.Generic.List[object]
 
-    $fwPattern      = '(?i)\b(firmware|bios|uefi|insyde|phoenix\s*bios|capsule\s*update|embedded\s*controller|system\s*hardware\s*update|me\s*firmware|tpm\s*firmware|ssd\s*firmware|nvme\s*firmware|dock\s*firmware|thunderbolt\s*firmware)\b'
-    $gpuPattern     = '(?i)(-\s*display\b|\bgraphics\b|\bgeforce\b|\bradeon\b|\bquadro\b|\bwddm\b|\bvideo\s*adapter\b|\bdisplay\s*adapter\b|\bintel.*(hd|uhd|iris|arc)\b)'
-    $storagePattern = '(?i)(-\s*scsiadapter\b|-\s*hdc\b|\bintel\s*vmd\b|\brapid\s*storage\b|\brst\s*controller\b|\braid\s*controller\b|\bstorage\s*controller\b|\bnvme\s*controller\b)'
-    $previewPattern = '(?i)(\bpreview\b|\bbeta\b|\binsider\b|\bfeature\s*update\b|^windows\s*1[01],?\s*version\s*2\dh\d)'
+    $fwPattern      = '(?i)\b(firmware|bios|uefi|insyde|phoenix\s*bios|american\s*megatrends|ami\s*bios|capsule\s*update|embedded\s*controller|ec\s*firmware|pd\s*firmware|retimer|system\s*hardware\s*update|management\s*engine|mei|me\s*firmware|tpm\s*firmware|ftpm|microcode|ssd\s*firmware|nvme\s*firmware|dock\s*firmware|thunderbolt\s*firmware|rom\s*update|flash\s*update|bios\s*update)\b'
+    $gpuPattern     = '(?i)(-\s*display\b|\bgraphics\b|\bgeforce\b|\bradeon\b|\bquadro\b|\bdisplaylink\b|\bwddm\b|\bvideo\s*adapter\b|\bdisplay\s*adapter\b|\bnvidia\b.*\b(display|graphics|geforce|quadro|rtx|gtx|wddm)\b|\bintel\s*(\(r\)\s*)?(hd|uhd|iris|arc)\b)'
+    $storagePattern = '(?i)(-\s*scsiadapter\b|-\s*hdc\b|-\s*diskdrive\b|\bintel\s*vmd\b|\brapid\s*storage\b|\brst\s*controller\b|\braid\s*controller\b|\bstorage\s*controller\b|\bnvme\s*controller\b|\bahci\b|\bsata\s*controller\b|\biastor\b|\bstornvme\b|\bjmicron\b|\basmedia\b)'
+    $previewPattern = '(?i)(\bpreview\b|\bbeta\b|\binsider\b|\bfeature\s*update\b|\bfeature\s*upgrade\b|\brelease\s*candidate\b|\bupgrade\s*to\s*windows\b|^windows\s*1[01],?\s*version\s*2\dh\d)'
 
     foreach ($u in $searchResult.Updates) {
-        $title = [string]$u.Title
-        $desc = ""
-        $drvClass = ""
-        $catText = ""
-        $sizeMB = 0
-        $mayReboot = $false
+        $title      = [string]$u.Title
+        $uType      = 1
+        $desc       = ""
+        $drvClass   = ""
+        $drvModel   = ""
+        $catText    = ""
+        $sizeMB     = 0
+        $mayReboot  = $false
         $needsInput = $false
 
+        try { $uType = [int]$u.Type } catch {}
         try { $desc = [string]$u.Description } catch {}
         try { $drvClass = [string]$u.DriverClass } catch {}
+        try { $drvModel = [string]$u.DriverModel } catch {}
         try {
             $cats = @()
             foreach ($c in $u.Categories) { $cats += [string]$c.Name }
@@ -574,14 +729,21 @@ try {
         try { $mayReboot = ($u.InstallationBehavior.RebootBehavior -ne 0) } catch {}
         try { $needsInput = [bool]$u.InstallationBehavior.CanRequestUserInput } catch {}
 
+        # Check description for firmware ONLY on Driver updates (prevents skipping OS security patches)
+        $isFwMatch = ($catText -match '(?i)\b(firmware|bios|uefi)\b') -or
+                     ($drvClass -match '(?i)firmware') -or
+                     ($title -match $fwPattern) -or
+                     ($drvModel -match $fwPattern) -or
+                     (($uType -eq 2) -and ($desc -match $fwPattern))
+
         $skipReason = $null
-        if ($catText -match '(?i)\b(firmware|bios|uefi)\b' -or $drvClass -match '(?i)firmware' -or $title -match $fwPattern -or $desc -match $fwPattern) {
-            $skipReason = "Firmware/BIOS/UEFI (brick risk)"
-        } elseif ($drvClass -match '(?i)display' -or $title -match $gpuPattern) {
-            $skipReason = "Display/GPU driver (black screen/taskbar/BSOD risk)"
-        } elseif ($drvClass -match '(?i)(scsiadapter|hdc|raid)' -or $title -match $storagePattern) {
-            $skipReason = "Storage/RAID/VMD driver (boot BSOD risk)"
-        } elseif ($title -match $previewPattern) {
+        if ($isFwMatch) {
+            $skipReason = "Firmware/BIOS/UEFI/ME (brick risk)"
+        } elseif ($drvClass -match '(?i)display' -or $title -match $gpuPattern -or $drvModel -match $gpuPattern) {
+            $skipReason = "Display/GPU/DisplayLink driver (black screen/taskbar/BSOD risk)"
+        } elseif ($drvClass -match '(?i)(scsiadapter|hdc|raid|diskdrive)' -or $title -match $storagePattern -or $drvModel -match $storagePattern) {
+            $skipReason = "Storage/RAID/VMD/Disk driver (boot BSOD risk)"
+        } elseif ($catText -match '(?i)\b(upgrades|feature\s*packs)\b' -or $title -match $previewPattern) {
             $skipReason = "Preview/Beta/Feature Upgrade (stability risk)"
         } elseif ($needsInput) {
             $skipReason = "Requires interactive user input"
@@ -590,7 +752,8 @@ try {
         if ($skipReason) {
             [void]$skippedList.Add([PSCustomObject]@{ Title = $title; Reason = $skipReason })
         } else {
-            [void]$safeList.Add([PSCustomObject]@{ Update = $u; Title = $title; SizeMB = $sizeMB; MayReboot = $mayReboot })
+            $kindTag = if ($uType -eq 2) { "Driver" } else { "Windows/Software" }
+            [void]$safeList.Add([PSCustomObject]@{ Update = $u; Title = $title; Kind = $kindTag; SizeMB = $sizeMB; MayReboot = $mayReboot })
         }
     }
 
@@ -609,14 +772,15 @@ try {
         for ($i = 0; $i -lt $safeList.Count; $i++) {
             $item = $safeList[$i]
             $rbTag = if ($item.MayReboot) { " [May need reboot]" } else { "" }
-            Write-Host ("  [{0}] (Max est. {1} MB){2} {3}" -f ($i + 1), $item.SizeMB, $rbTag, $item.Title) -ForegroundColor White
+            Write-Host ("  [{0}] [{1}] (Max est. {2} MB){3} {4}" -f ($i + 1), $item.Kind, $item.SizeMB, $rbTag, $item.Title) -ForegroundColor White
             if ($activeRemote.Count -gt 0 -and $item.Title -match '(?i)\b(net|wifi|wi-fi|wireless|ethernet|lan)\b') {
-                Write-Host "      Note: Network driver while VPN/remote tool is active." -ForegroundColor Yellow
+                Write-Host "      Note: Network driver while VPN/remote session is active." -ForegroundColor Yellow
             }
         }
         Write-Host "Note: 'Max est.' is Microsoft's upper bound, not actual download size." -ForegroundColor DarkGray
+        Write-Host "Large Windows cumulative updates can take 15-30+ minutes to install." -ForegroundColor DarkGray
 
-        $confirm = (Read-Host "`nInstall these $($safeList.Count) safe update(s)? [Y/N]").Trim().ToUpper()
+        $confirm = Read-SafeYesNo "`nInstall these $($safeList.Count) safe update(s)? [Y/N]"
         if ($confirm -eq 'Y') {
             $dlColl = New-Object -ComObject Microsoft.Update.UpdateColl
             foreach ($item in $safeList) {
@@ -680,14 +844,24 @@ try {
         Write-Host "ACTION NEEDED: Restart PC (Option 11 in main menu) to finish applying updates." -ForegroundColor Yellow
     }
 } catch {
-    if ($_.Exception.Message -eq "WU_BUSY" -or $_.Exception.Message -eq "WU_REBOOT_FIRST") {
-        Write-Host "Update step paused safely." -ForegroundColor Yellow
+    $msg = $_.Exception.Message
+    if ($msg -eq "WU_BUSY" -or $msg -eq "WU_REBOOT_FIRST" -or $msg -eq "WU_DISABLED") {
+        Write-Host "Update step stopped safely ($msg)." -ForegroundColor Yellow
     } else {
-        Write-Host "Updater encountered an error: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "Updater encountered an error: $msg" -ForegroundColor Red
     }
 } finally {
-    try { Stop-Transcript | Out-Null } catch {}
-    Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+    if ($ownsLock) {
+        try { Stop-Transcript | Out-Null } catch {}
+        if (Test-Path -LiteralPath $PidFile) {
+            $storedPid = (Get-Content -LiteralPath $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+            if ($storedPid -and $storedPid.Trim() -eq "$PID") {
+                Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+        try { $mutex.ReleaseMutex() } catch {}
+    }
+    if ($null -ne $mutex) { $mutex.Dispose() }
     if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
     }
@@ -695,15 +869,15 @@ try {
 
 Write-Host "Log saved to: $LogPath" -ForegroundColor DarkGray
 Write-Host "Window will auto-close in 60 seconds (press any key to close now)..." -ForegroundColor Cyan
-$closeEnd = (Get-Date).AddSeconds(60)
-while ((Get-Date) -lt $closeEnd) {
+$closeSw = [System.Diagnostics.Stopwatch]::StartNew()
+while ($closeSw.Elapsed.TotalSeconds -lt 60) {
     try {
         if ([console]::KeyAvailable) {
             [void][console]::ReadKey($true)
             break
         }
     } catch {
-        Read-Host "Press Enter to close" | Out-Null
+        try { Read-Host "Press Enter to close" | Out-Null } catch {}
         break
     }
     Start-Sleep -Milliseconds 150
@@ -711,13 +885,16 @@ while ((Get-Date) -lt $closeEnd) {
 '@
 
     try {
-        Set-Content -LiteralPath $BgScript -Value $updateScript -Encoding ASCII -Force -ErrorAction Stop
-        Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$BgScript`"" -Verb RunAs -ErrorAction Stop
+        Set-Content -LiteralPath $bgScript -Value $updateScript -Encoding ASCII -Force -ErrorAction Stop
+        $child = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$bgScript`"" -Verb RunAs -PassThru -ErrorAction Stop
+        if ($child) {
+            Set-Content -LiteralPath $PidFile -Value "$($child.Id)" -Encoding ASCII -Force -ErrorAction SilentlyContinue
+        }
         Write-Host "Safe background updater launched in a separate window!" -ForegroundColor Green
         Write-Host "Closing this menu after 5m timeout will NOT interrupt it." -ForegroundColor DarkGray
     } catch {
         Write-Host "Failed to launch background updater: $($_.Exception.Message)" -ForegroundColor Red
-        Remove-Item -LiteralPath $BgScript -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $bgScript -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -725,8 +902,8 @@ while ((Get-Date) -lt $closeEnd) {
 while ($true) {
     Clear-Host
     Write-Host "-------------------------------------------------------" -ForegroundColor Cyan
-    Write-Host " T H E   O N E   S Y S T E M S   v2.1" -ForegroundColor Cyan
-    Write-Host " Authorized Operations Terminal (Safe Cloud Edition)" -ForegroundColor DarkGray
+    Write-Host " T H E   O N E   S Y S T E M S   v2.2" -ForegroundColor Cyan
+    Write-Host " Authorized Operations Terminal (Final Safe Edition)" -ForegroundColor DarkGray
     Write-Host "-------------------------------------------------------" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "[1]  Reactivate THE ONE PC Authorized Windows" -ForegroundColor Green
@@ -738,7 +915,7 @@ while ($true) {
     Write-Host "[7]  Enable MM Agent & Safe Optimization Suite" -ForegroundColor Green
     Write-Host "[8]  Safe Driver, WU & App Updater (Filtered, BG)" -ForegroundColor Cyan
     Write-Host "[9]  One-Click ALL Optimizations (Modules 4 + 6 + 7)" -ForegroundColor Magenta
-    Write-Host "[10] Disable Smart App Control (Win11, Irreversible!)" -ForegroundColor Yellow
+    Write-Host "[10] Disable Smart App Control (Win11 22H2+, Irreversible!)" -ForegroundColor Yellow
     Write-Host "[11] Restart PC Safely (Update Guard + Confirm)" -ForegroundColor Red
     Write-Host "[0]  Exit Terminal" -ForegroundColor DarkGray
     Write-Host "-------------------------------------------------------" -ForegroundColor Cyan
@@ -752,10 +929,12 @@ while ($true) {
             Write-Host "Activating Windows via MAS HWID..." -ForegroundColor Yellow
             try {
                 $scriptText = irm -Uri "https://get.activated.win" -UseBasicParsing -ErrorAction Stop
-                if (-not [string]::IsNullOrWhiteSpace($scriptText)) {
-                    & ([ScriptBlock]::Create($scriptText)) /HWID
-                } else {
+                if ([string]::IsNullOrWhiteSpace($scriptText)) {
                     Write-Host "Received empty response from server." -ForegroundColor Red
+                } elseif ($scriptText -match '(?i)^\s*(<!doctype|<html)') {
+                    Write-Host "Blocked by firewall/proxy (server returned HTML instead of script)." -ForegroundColor Red
+                } else {
+                    & ([ScriptBlock]::Create($scriptText)) /HWID
                 }
             } catch {
                 Write-Host "Option [1] failed: $($_.Exception.Message)" -ForegroundColor Red
@@ -765,10 +944,12 @@ while ($true) {
             Write-Host "Activating Office via MAS Ohook..." -ForegroundColor Yellow
             try {
                 $scriptText = irm -Uri "https://get.activated.win" -UseBasicParsing -ErrorAction Stop
-                if (-not [string]::IsNullOrWhiteSpace($scriptText)) {
-                    & ([ScriptBlock]::Create($scriptText)) /Ohook
-                } else {
+                if ([string]::IsNullOrWhiteSpace($scriptText)) {
                     Write-Host "Received empty response from server." -ForegroundColor Red
+                } elseif ($scriptText -match '(?i)^\s*(<!doctype|<html)') {
+                    Write-Host "Blocked by firewall/proxy (server returned HTML instead of script)." -ForegroundColor Red
+                } else {
+                    & ([ScriptBlock]::Create($scriptText)) /Ohook
                 }
             } catch {
                 Write-Host "Option [2] failed: $($_.Exception.Message)" -ForegroundColor Red
@@ -780,7 +961,12 @@ while ($true) {
             try {
                 Invoke-WebRequest -Uri "https://raw.githubusercontent.com/alvinliew88/km/main/Ohook_Activation_AIO.cmd" -OutFile $cmdPath -UseBasicParsing -ErrorAction Stop
                 if ((Test-Path -LiteralPath $cmdPath) -and ((Get-Item -LiteralPath $cmdPath).Length -gt 0)) {
-                    Start-Process -FilePath $cmdPath -Wait -ErrorAction Stop
+                    $head = (Get-Content -LiteralPath $cmdPath -TotalCount 5 -ErrorAction SilentlyContinue) -join "`n"
+                    if ($head -match '(?i)<!doctype|<html') {
+                        Write-Host "Downloaded file looks like an HTML error/block page; aborting execution." -ForegroundColor Red
+                    } else {
+                        Start-Process -FilePath $cmdPath -Wait -ErrorAction Stop
+                    }
                 } else {
                     Write-Host "Downloaded file is missing or empty (blocked by AV or network)." -ForegroundColor Red
                 }
@@ -813,6 +999,7 @@ while ($true) {
                     if ($hasNonInt) { $installArgs += "--disable-interactivity" }
                     Write-Host "-> $appId" -ForegroundColor Cyan
                     try {
+                        $global:LASTEXITCODE = 0
                         & winget @installArgs
                         if ($LASTEXITCODE -ne 0) {
                             Write-Host "   Note: $appId returned exit code $LASTEXITCODE (may already be installed or failed)." -ForegroundColor Yellow
@@ -870,27 +1057,28 @@ while ($true) {
             try {
                 $buildNum = [int](Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue).CurrentBuildNumber
             } catch {}
-            if ($buildNum -gt 0 -and $buildNum -lt 22000) {
-                Write-Host "Smart App Control exists only on Windows 11. Skipping on Windows 10 (Build $buildNum)." -ForegroundColor Yellow
+            if ($buildNum -gt 0 -and $buildNum -lt 22621) {
+                Write-Host "Smart App Control requires Windows 11 22H2 (Build 22621+). Skipping on Build $buildNum." -ForegroundColor Yellow
             } else {
                 $ciPath = "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy"
                 $currentSac = $null
-                if (Test-Path $ciPath) {
+                if (Test-Path -Path $ciPath) {
                     $prop = Get-ItemProperty -Path $ciPath -Name "VerifiedAndReputablePolicyState" -ErrorAction SilentlyContinue
                     if ($null -ne $prop) { $currentSac = $prop.VerifiedAndReputablePolicyState }
                 }
                 if ($currentSac -eq 0) {
                     Write-Host "Smart App Control is already Off (0)." -ForegroundColor Green
                 } else {
-                    Write-Host "WARNING: Turning Smart App Control OFF on Windows 11 is IRREVERSIBLE." -ForegroundColor Red
-                    Write-Host "It cannot be turned back on without resetting or reinstalling Windows." -ForegroundColor Yellow
+                    Write-Host "WARNING: Turning Smart App Control OFF on Windows 11 is traditionally IRREVERSIBLE." -ForegroundColor Red
+                    Write-Host "Re-enabling it may require resetting or reinstalling Windows." -ForegroundColor Yellow
                     $sacConfirm = Read-ConsoleInput -Prompt "Type YES to disable Smart App Control (anything else cancels): " -Timeout $DefaultTimeoutSec
                     if ($null -eq $sacConfirm) { exit }
                     if ($sacConfirm.Trim().ToUpper() -eq 'YES') {
                         try {
-                            if (-not (Test-Path $ciPath)) { New-Item -Path $ciPath -Force -ErrorAction Stop | Out-Null }
+                            if (-not (Test-Path -Path $ciPath)) { New-Item -Path $ciPath -Force -ErrorAction Stop | Out-Null }
                             Set-ItemProperty -Path $ciPath -Name "VerifiedAndReputablePolicyState" -Value 0 -Type DWord -Force -ErrorAction Stop
                             if (Get-Command "CiTool.exe" -ErrorAction SilentlyContinue) {
+                                $global:LASTEXITCODE = 0
                                 & CiTool.exe -r 2>&1 | Out-Null
                                 if ($LASTEXITCODE -eq 0) {
                                     Write-Host "Code Integrity policy refreshed via CiTool.exe -r." -ForegroundColor Green
@@ -910,7 +1098,7 @@ while ($true) {
             }
         }
         '11' {
-            $busy = Test-SystemUpdateBusy
+            $busy = Test-SystemUpdateBusy -IncludeWU
             if ($busy.Count -gt 0) {
                 Write-Host "RESTART BLOCKED: Active update or installer detected!" -ForegroundColor Red
                 Write-Host "Busy items: $($busy -join ', ')" -ForegroundColor Yellow
