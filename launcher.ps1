@@ -1,5 +1,5 @@
 # ==============================================================================
-# THE ONE SYSTEMS - Authorized Operations Terminal v2.3 (Hardened ASCII Edition)
+# THE ONE SYSTEMS - Authorized Operations Terminal v2.4 (Final Hardened ASCII)
 # ==============================================================================
 
 # Global settings and paths
@@ -8,6 +8,7 @@ $StateDir          = Join-Path $env:ProgramData "TheOneSystems"
 $PidFile           = Join-Path $StateDir "updater.pid"
 $DefaultTimeoutSec = 300
 $ExpectedAuthCode  = "8888"
+$script:LogoState  = $null
 
 # Enable TLS 1.2 (and TLS 1.3 if available in current .NET runtime)
 try {
@@ -153,11 +154,8 @@ function Ensure-SafeStateDir {
 
     # Restrict write access to SYSTEM and Administrators (language-independent SIDs)
     try {
-        $acl = Get-Acl -LiteralPath $StateDir -ErrorAction Stop
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
         $acl.SetAccessRuleProtection($true, $false)
-        foreach ($rule in @($acl.Access)) {
-            [void]$acl.RemoveAccessRule($rule)
-        }
         $sidSys   = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
         $sidAdmin = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
         $sidUsers = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-545")
@@ -376,10 +374,109 @@ function Clear-TempFilesSafely {
     Write-Host "Temp Cleanup Complete." -ForegroundColor Green
 }
 
+# Adaptive white bottom logo (works in fullscreen, 80x25 CMD, and tiny windows)
+function Show-BottomLogo {
+    $script:LogoState = $null
+
+    $tier1 = @(
+        '#####  #   #  #####      ###   #   #  #####',
+        '  #    #   #  #         #   #  ##  #  #    ',
+        '  #    #####  ####      #   #  # # #  #### ',
+        '  #    #   #  #         #   #  #  ##  #    ',
+        '  #    #   #  #####      ###   #   #  #####'
+    )
+    $tier2 = @(
+        '_____  |   |  _____     ___   |\  |  _____',
+        '  |    |---|  |__      |   |  | \ |  |__  ',
+        '  |    |   |  |____    |___|  |  \|  |____'
+    )
+    $tier3 = @(
+        'T  H  E   O  N  E'
+    )
+
+    try {
+        $promptLeft  = [Console]::CursorLeft
+        $promptTop   = [Console]::CursorTop
+        $winTop      = [Console]::WindowTop
+        $winHeight   = [Console]::WindowHeight
+        $winWidth    = [Console]::WindowWidth
+        $bufWidth    = [Console]::BufferWidth
+        $bufHeight   = [Console]::BufferHeight
+        $usableWidth = [Math]::Min($winWidth, $bufWidth) - 1
+        $winBottom   = $winTop + $winHeight - 1
+        $spaceBelow  = $winBottom - $promptTop
+        $menuWidth   = [Math]::Min(55, $usableWidth)
+
+        if ($usableWidth -lt 18) { return }
+
+        $selected  = $null
+        $targetTop = -1
+
+        if ($spaceBelow -ge 7 -and $usableWidth -ge 45) {
+            $selected  = $tier1
+            $bottomPad = if ($spaceBelow -ge 9) { 2 } else { 1 }
+            $targetTop = $winBottom - $selected.Count - $bottomPad + 1
+        } elseif ($spaceBelow -ge 5 -and $usableWidth -ge 44) {
+            $selected  = $tier2
+            $targetTop = $winBottom - $selected.Count
+        } elseif ($spaceBelow -ge 2) {
+            $selected  = $tier3
+            $targetTop = if ($spaceBelow -ge 3) { $winBottom - 1 } else { $winBottom }
+        } else {
+            # Ultra-short window fallback: print inline right above prompt
+            $inlinePad = [Math]::Max(0, [int][Math]::Floor(($menuWidth - $tier3[0].Length) / 2))
+            Write-Host ((" " * $inlinePad) + $tier3[0]) -ForegroundColor White
+            return
+        }
+
+        $maxLen  = $selected[0].Length
+        $padLeft = [Math]::Max(0, [int][Math]::Floor(($menuWidth - $maxLen) / 2))
+
+        if ($targetTop -ge ($promptTop + 1) -and ($targetTop + $selected.Count - 1) -lt $bufHeight -and ($padLeft + $maxLen) -lt $bufWidth) {
+            for ($i = 0; $i -lt $selected.Count; $i++) {
+                [Console]::SetCursorPosition($padLeft, ($targetTop + $i))
+                Write-Host $selected[$i] -ForegroundColor White -NoNewline
+            }
+            $script:LogoState = @{
+                Top    = $targetTop
+                Count  = $selected.Count
+                Left   = $padLeft
+                Length = $maxLen
+            }
+            [Console]::SetCursorPosition($promptLeft, $promptTop)
+        }
+    } catch {}
+}
+
+function Clear-BottomLogo {
+    if ($null -eq $script:LogoState) { return }
+    try {
+        $state = $script:LogoState
+        $script:LogoState = $null
+        $curLeft   = [Console]::CursorLeft
+        $curTop    = [Console]::CursorTop
+        $bufWidth  = [Console]::BufferWidth
+        $bufHeight = [Console]::BufferHeight
+        $blankLen  = [Math]::Min($state.Length, [Math]::Max(0, $bufWidth - $state.Left - 1))
+        if ($blankLen -le 0) { return }
+        $blankStr  = " " * $blankLen
+        for ($i = 0; $i -lt $state.Count; $i++) {
+            $y = $state.Top + $i
+            if ($y -ge $curTop -and $y -lt $bufHeight -and $state.Left -ge 0) {
+                [Console]::SetCursorPosition($state.Left, $y)
+                Write-Host $blankStr -NoNewline
+            }
+        }
+        if ($curTop -lt $bufHeight -and $curLeft -lt $bufWidth) {
+            [Console]::SetCursorPosition($curLeft, $curTop)
+        }
+    } catch {}
+}
+
 # 7. Core Optimization Suite (SysMain and WSearch intentionally preserved)
 function Run-OptimizationSuite {
     Write-Host "=======================================================" -ForegroundColor Cyan
-    Write-Host "   THE ONE SYSTEMS - Safe Optimization Suite v2.3      " -ForegroundColor Cyan
+    Write-Host "   THE ONE SYSTEMS - Safe Optimization Suite v2.4      " -ForegroundColor Cyan
     Write-Host "=======================================================" -ForegroundColor Cyan
 
     Write-Host "[1/4] Enabling MMAgent Memory Compression..." -ForegroundColor Green
@@ -499,7 +596,7 @@ function Start-SafeBackgroundUpdater {
     $bgScript = Join-Path $StateDir ("bg_updater_{0}.ps1" -f $randId)
 
     $updateScript = @'
-# THE ONE SYSTEMS - Safe Background Updater v2.3 (Hardened ASCII Only)
+# THE ONE SYSTEMS - Safe Background Updater v2.4 (Hardened ASCII Only)
 $StateDir         = Join-Path $env:ProgramData "TheOneSystems"
 $PidFile          = Join-Path $StateDir "updater.pid"
 $LogPath          = Join-Path $StateDir ("update_log_{0}.txt" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
@@ -663,7 +760,7 @@ try {
     }
 
     Write-Host "=========================================================" -ForegroundColor Cyan
-    Write-Host "   THE ONE SYSTEMS - Safe Updater v2.3 (Preview + Guard) " -ForegroundColor Cyan
+    Write-Host "   THE ONE SYSTEMS - Safe Updater v2.4 (Preview + Guard) " -ForegroundColor Cyan
     Write-Host "=========================================================" -ForegroundColor Cyan
     Write-Host "Closing the main launcher window will NOT stop this updater." -ForegroundColor DarkGray
     Write-Host "Idle Y/N prompts auto-exit in 5 minutes to release locks." -ForegroundColor DarkGray
@@ -740,7 +837,7 @@ try {
         foreach ($rawItem in $wgLines) {
             $rawStr = [string]$rawItem
             $clean  = [regex]::Replace($rawStr, '\x1B\[[0-9;?]*[ -/]*[@-~]', '')
-            $parts  = $clean -split "`r" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+            $parts  = @($clean -split "`r" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
             if ($parts.Count -eq 0) { continue }
             $line = ([string]($parts | Select-Object -Last 1)).TrimEnd()
 
@@ -1099,8 +1196,8 @@ while ($closeSw.Elapsed.TotalSeconds -lt $closeWaitSec) {
 while ($true) {
     Clear-Host
     Write-Host "-------------------------------------------------------" -ForegroundColor Cyan
-    Write-Host " T H E   O N E   S Y S T E M S   v2.3" -ForegroundColor Cyan
-    Write-Host " Authorized Operations Terminal (Hardened Edition)" -ForegroundColor DarkGray
+    Write-Host " T H E   O N E   S Y S T E M S   v2.4" -ForegroundColor Cyan
+    Write-Host " Authorized Operations Terminal (Final Safe Edition)" -ForegroundColor DarkGray
     Write-Host "-------------------------------------------------------" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "[1]  Reactivate THE ONE PC Authorized Windows" -ForegroundColor Green
@@ -1117,7 +1214,9 @@ while ($true) {
     Write-Host "[0]  Exit Terminal" -ForegroundColor DarkGray
     Write-Host "-------------------------------------------------------" -ForegroundColor Cyan
 
+    Show-BottomLogo
     $rawChoice = Read-ConsoleInput -Prompt "> Select module: " -Timeout $DefaultTimeoutSec
+    Clear-BottomLogo
     if ($null -eq $rawChoice) { exit }
     $choice = $rawChoice.Trim()
 
