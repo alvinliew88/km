@@ -76,7 +76,65 @@ if ($null -eq $authCode -or $authCode -ne "8888") {
     exit
 }
 
-# 6. 核心优化函数 (已移除禁用 WSearch)
+# 6. 任务栏防丢失保护函数 (安全重启 & 兜底检测)
+function Ensure-ExplorerRunning {
+    if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) {
+        Write-Host "Explorer not running. Restoring Taskbar..." -ForegroundColor Yellow
+        try {
+            Start-Process -FilePath "$env:WINDIR\explorer.exe" -ErrorAction Stop
+            Start-Sleep -Seconds 2
+        } catch {
+            Write-Host "Auto-restore failed. Open Task Manager (Ctrl+Shift+Esc) -> Run new task -> explorer.exe" -ForegroundColor Red
+        }
+    }
+}
+
+function Restart-ExplorerSafely {
+    # 确保 Windows 允许在 Explorer 崩溃后自动拉起任务栏
+    $winlogonPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
+    if (Test-Path $winlogonPath) {
+        Set-ItemProperty -Path $winlogonPath -Name "AutoRestartShell" -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
+    }
+
+    # 若后台正在安装驱动、系统更新或 MSI 安装包，则跳过强杀 Explorer 以保护任务栏
+    $busyProcs = Get-Process -Name "TiWorker", "TrustedInstaller", "drvinst", "msiexec" -ErrorAction SilentlyContinue
+    if ($busyProcs) {
+        Write-Host "Active update/driver installer detected. Skipping Explorer restart to protect Taskbar." -ForegroundColor Yellow
+        Write-Host "Visual effects will apply automatically after the next PC restart." -ForegroundColor DarkGray
+        return
+    }
+
+    Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+
+    # 最多等待 6 秒，优先让 Windows (Winlogon) 自动以普通用户权限恢复任务栏
+    $restored = $false
+    for ($i = 0; $i -lt 6; $i++) {
+        Start-Sleep -Seconds 1
+        if (Get-Process -Name explorer -ErrorAction SilentlyContinue) {
+            $restored = $true
+            break
+        }
+    }
+
+    # 若超过 6 秒仍未自动拉起，则手动启动 explorer.exe 兜底
+    if (-not $restored) {
+        Write-Host "Auto-restart delayed. Manually restoring Windows Explorer..." -ForegroundColor Yellow
+        try {
+            Start-Process -FilePath "$env:WINDIR\explorer.exe" -ErrorAction Stop
+            Start-Sleep -Seconds 2
+        } catch {
+            Write-Host "Could not start explorer.exe automatically: $($_.Exception.Message)" -ForegroundColor Red
+        }
+    }
+
+    if (Get-Process -Name explorer -ErrorAction SilentlyContinue) {
+        Write-Host "Explorer & Taskbar verified running." -ForegroundColor Green
+    } else {
+        Write-Host "Warning: Explorer not detected. Press Ctrl+Shift+Esc -> Run new task -> explorer.exe" -ForegroundColor Red
+    }
+}
+
+# 7. 核心优化函数 (已移除禁用 WSearch，并启用安全重启 Explorer)
 function Run-OptimizationSuite {
     Write-Host "===================================================" -ForegroundColor Cyan
     Write-Host "   THE ONE SYSTEMS - Ultimate Optimization Suite   " -ForegroundColor Cyan
@@ -102,15 +160,15 @@ function Run-OptimizationSuite {
     Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "IconsOnly" -Value 0 -Force -ErrorAction SilentlyContinue
     Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "DropShadow" -Value 1 -Force -ErrorAction SilentlyContinue
 
-    Write-Host "[5/5] Restarting Explorer for instant visual application..." -ForegroundColor Green
-    Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+    Write-Host "[5/5] Safely restarting Explorer for visual application..." -ForegroundColor Green
+    Restart-ExplorerSafely
 
     Write-Host "===================================================" -ForegroundColor Cyan
     Write-Host "   Optimization Complete!                          " -ForegroundColor Cyan
     Write-Host "===================================================" -ForegroundColor Cyan
 }
 
-# 7. 卸载无用软件及 Copilot/OneDrive 核心逻辑块
+# 8. 卸载无用软件及 Copilot/OneDrive 核心逻辑块
 function Run-BloatwareRemoval {
     Write-Host "Disabling Copilot & Telemetry..." -ForegroundColor Yellow
     $CopilotPath = "HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot"
@@ -133,7 +191,7 @@ function Run-BloatwareRemoval {
     Get-AppxPackage *Facebook* | Remove-AppxPackage -ErrorAction SilentlyContinue
 }
 
-# 8. 主菜单循环
+# 9. 主菜单循环
 while ($true) {
     Clear-Host
     Write-Host "---------------------------------------------------" -ForegroundColor Cyan
@@ -200,8 +258,24 @@ while ($true) {
         '8' {
             Write-Host "Launching independent background updater window..." -ForegroundColor Cyan
             $updateScript = @'
+function Ensure-Explorer {
+    if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) {
+        Write-Host "Explorer stopped unexpectedly. Restoring Taskbar..." -ForegroundColor Yellow
+        Start-Process -FilePath "$env:WINDIR\explorer.exe" -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+    }
+}
+
+$winlogonPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
+if (Test-Path $winlogonPath) {
+    Set-ItemProperty -Path $winlogonPath -Name "AutoRestartShell" -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host "Note: Your screen may flash briefly if a display driver is updated." -ForegroundColor DarkGray
 Write-Host "=== [1/2] Updating All Apps via WinGet ===" -ForegroundColor Yellow
 winget upgrade --all --accept-source-agreements --accept-package-agreements
+Ensure-Explorer
+
 Write-Host "`n=== [2/2] Detecting & Installing All Windows Drivers (PSWindowsUpdate) ===" -ForegroundColor Yellow
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 if (-not (Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue)) {
@@ -212,8 +286,10 @@ if (-not (Get-Module -ListAvailable -Name PSWindowsUpdate)) {
 }
 Import-Module PSWindowsUpdate
 Get-WindowsUpdate -MicrosoftUpdate -AcceptAll -Install -IgnoreReboot
+Ensure-Explorer
+
 Write-Host "`n=== ALL DRIVER & APP UPDATES COMPLETE ===" -ForegroundColor Green
-Write-Host "You can close this window now (restart PC if drivers were updated)." -ForegroundColor Cyan
+Write-Host "You can close this window now (restart PC via Option 11 if drivers were updated)." -ForegroundColor Cyan
 Read-Host "Press Enter to close"
 '@
             $encodedCmd = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($updateScript))
@@ -257,6 +333,7 @@ Read-Host "Press Enter to close"
     }
 
     if ($choice -ne '11' -and $choice -ne '0') {
+        Ensure-ExplorerRunning
         Write-Host "`nOperation finished." -ForegroundColor Cyan
         $returnWait = Read-ConsoleInput -Prompt "Press Enter to return to Main Menu... (5m timeout)" -Timeout 300
         if ($null -eq $returnWait) { exit }
